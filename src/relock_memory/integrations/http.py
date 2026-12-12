@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .. import __version__
 from ..episode import Episode
 from ..memory import Memory
+from ..policy import WritePolicy
 from ..signals import _PROGRAMMATIC_STATUS, _TRANSIENT_STATUS, ErrorClass, Signal
 from ..types import (
     ConflictError,
@@ -75,6 +76,7 @@ class Service:
         self.max_episodes = max_episodes
         self.k = k
         self._eps: dict[str, list[Any]] = {}  # id -> [episode, last_used, busy]
+        self._opening = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._sweeper: threading.Thread | None = None
@@ -163,7 +165,7 @@ class Service:
         start = bisect.bisect_right(items, after, key=lambda i: i.id) if after else 0
         page = items[start:start + limit]
         more = start + limit < len(items)
-        return {"items": [item_json(i) for i in page], "total": len(items),
+        return {"items": [item_json(i) for i in self.memory._refresh_counters(page)], "total": len(items),
                 "next_after": page[-1].id if more and page else None}
 
     def get_item(self, ref: str, version: int | None) -> dict[str, Any]:
@@ -175,15 +177,23 @@ class Service:
     def begin(self, body: dict[str, Any]) -> dict[str, Any]:
         self._sweep()
         with self._lock:
-            if len(self._eps) >= self.max_episodes:
+            if len(self._eps) + self._opening >= self.max_episodes:
                 raise ApiError(429, f"too many open episodes ({self.max_episodes}); close some first",
                                "too_many_episodes")
-        # meta is client data: pass it as a dict, never as keyword arguments, so keys such as
-        # "policy" or "task" stay metadata instead of reaching episode parameters.
-        ep = Episode(self.memory, _opt_str(body, "task") or "", dict(_opt_dict(body, "meta") or {}))
+            self._opening += 1
+        try:  # reserve capacity without holding the registry lock across I/O or event hooks
+            ep = Episode(self.memory, _opt_str(body, "task") or "", dict(_opt_dict(body, "meta") or {}))
+        except BaseException:
+            with self._lock:
+                self._opening -= 1
+            raise
         with self._lock:
-            self._eps[ep.id] = [ep, time.monotonic(), 0]
-        return {"episode_id": ep.id}
+            self._opening -= 1
+            if not self._stop.is_set():
+                self._eps[ep.id] = [ep, time.monotonic(), 0]
+                return {"episode_id": ep.id}
+        self._relock(ep)
+        raise ApiError(503, "server is stopping", "unavailable")
 
     def recall(self, eid: str, body: dict[str, Any]) -> dict[str, Any]:
         query = _str(body, "query")
@@ -694,10 +704,11 @@ def make_server(memory: Memory, host: str = "127.0.0.1", port: int = 8765, *, to
 
 
 def serve(db: str | None = None, *, host: str = "127.0.0.1", port: int = 8765, token: str | None = None,
-          rewriter: Any = None, idle_timeout: float | None = 1800.0, k: int = 3) -> None:
+          rewriter: Any = None, idle_timeout: float | None = 1800.0, k: int = 3,
+          policy: WritePolicy | None = None) -> None:
     if not logging.getLogger().handlers:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    memory = Memory(db, rewriter=rewriter)
+    memory = Memory(db, rewriter=rewriter, policy=policy)
     server, svc = make_server(memory, host, port, token=token, idle_timeout=idle_timeout, k=k)
     where = f"http://{host}:{server.server_address[1]}"
     print(f"relock {__version__} serving {where}/v1 (OpenAPI: {where}/v1/openapi.json)"
@@ -799,6 +810,7 @@ def openapi() -> dict[str, Any]:
                 "Decision": {"type": "object", "properties": {
                     "expectation_id": S, "matched": {"type": "boolean"}, "reason": S,
                     "verdict": {"type": "string", "enum": [v.value for v in Verdict]},
+                    "review_id": {**S, "description": "Pending proposal id, only for the review verdict."},
                     "item_id": S, "version": {"type": "integer"}, "new_version": {"type": ["integer", "null"]},
                     "evidence": {"type": "number"}, "required": {"type": "number"}, "delta": {}}},
                 "EpisodeSummary": {"type": "object", "properties": {

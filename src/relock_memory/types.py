@@ -206,6 +206,7 @@ class Verdict(str, Enum):
     CONFIRMED = "confirmed"        # prediction held; confidence up
     PENDING = "pending"            # trusted prediction error recorded; not enough evidence yet
     REWRITTEN = "rewritten"        # evidence crossed the threshold; item reconsolidated in place
+    REVIEW = "review"              # validated proposal awaiting an operator's decision
     BLOCKED = "blocked"            # error logged but not allowed to count (untrusted / transient)
     DECLINED = "declined"          # rewriter judged no change was justified
     INVALID_EDIT = "invalid_edit"  # proposed delta violated policy; nothing written
@@ -223,6 +224,7 @@ class Decision:
     evidence: float = 0.0
     required: float = 0.0
     delta: list[dict[str, Any]] | None = None
+    review_id: str | None = None
 
     @property
     def wrote(self) -> bool:
@@ -231,6 +233,7 @@ class Decision:
     def to_dict(self) -> dict[str, Any]:
         return {
             "verdict": self.verdict.value,
+            **({"review_id": self.review_id} if self.review_id else {}),
             "reason": self.reason,
             "item_id": self.item_id,
             "version": self.version,

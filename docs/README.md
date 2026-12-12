@@ -29,7 +29,7 @@ corrected mistakes don't come back. These pages go from a first run to productio
 |---|---|
 | [Configuration](configuration.md) | Write policy and its presets, retrieval, storage, rewriters (including small open models), event hooks, training-data export. |
 | [CLI](cli.md) | Every `relock` command: inspect items, explain pending evidence, read the audit log, edit, roll back, prune. |
-| [Production](production.md) | Logs, errors, several agents in one process, retention, Postgres, upgrades and measured scale. |
+| [Production](production.md) | [Review proposed edits](production.md#review-changes-before-rollout), [measure outcomes](production.md#measure-rewrite-outcomes), logs, errors, retention, Postgres, upgrades and measured scale. |
 
 ## Reference
 

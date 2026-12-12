@@ -7,6 +7,7 @@ Each example runs on its own, with no model or API key, and CI runs all of them 
 | [`01_quickstart.py`](01_quickstart.py) | The whole loop in about 60 lines: a stale rule, two trusted failures, an in-place rewrite, and the history. |
 | [`02_llm_rewriter.py`](02_llm_rewriter.py) | A model writes the fix from an error that carries no correction. Uses a local OpenAI-compatible server if `RELOCK_LLM_BASE_URL` is set, else a stub. |
 | [`03_langgraph_callbacks.py`](03_langgraph_callbacks.py) | LangChain / LangGraph: one callback handler, existing tools untouched. Needs `pip install "relock-memory[langchain]"`. |
+| [`04_review_and_impact.py`](04_review_and_impact.py) | Hold a correction, inspect the proposed diff, approve it and compare outcomes on the new version. |
 | [`http/curl.sh`](http/curl.sh) | The HTTP loop from a shell script. |
 | [`http/typescript/`](http/typescript/) | A small typed client and demo. Node 22.18 or later runs TypeScript directly: `node demo.ts`. |
 | [`http/rust/`](http/rust/) | The same loop from Rust: `cargo run`. |

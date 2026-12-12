@@ -135,20 +135,24 @@ class EmbeddingRetriever:
         self._lock = threading.Lock()
 
     def _vectors(self, items: Sequence[Item], *, prune: bool) -> list[tuple[list[float], float]]:
+        keys = [(i.id, i.version) for i in items]
         with self._lock:
-            missing = [i for i in items if (i.id, i.version) not in self._cache]
+            # Another query can prune the shared cache while this one waits on embed().
+            local = {key: self._cache[key] for key in keys if key in self._cache}
+        missing = [i for i in items if (i.id, i.version) not in local]
         if missing:  # embed outside the lock: it is usually a network call
-            vecs = self.embed([i.search_text() for i in missing])
-            with self._lock:
-                for i, v in zip(missing, vecs):
-                    vec = list(v)
-                    self._cache[(i.id, i.version)] = (vec, math.sqrt(sum(x * x for x in vec)))
+            vecs = list(self.embed([i.search_text() for i in missing]))
+            if len(vecs) != len(missing):
+                raise ValueError(f"embed returned {len(vecs)} vectors for {len(missing)} items")
+            for i, v in zip(missing, vecs):
+                vec = list(v)
+                local[(i.id, i.version)] = (vec, math.sqrt(sum(x * x for x in vec)))
         with self._lock:
-            out = [self._cache[(i.id, i.version)] for i in items]
-            if prune and len(self._cache) > len(items):
-                keep = {(i.id, i.version) for i in items}
-                self._cache = {key: v for key, v in self._cache.items() if key in keep}
-        return out
+            if prune:
+                self._cache = local
+            else:
+                self._cache.update(local)
+        return [local[key] for key in keys]
 
     @staticmethod
     def _cos(a: Sequence[float], b: Sequence[float]) -> float:

@@ -17,7 +17,7 @@ from typing import Any, TypeVar
 from ._util import new_id, now, parse_age, truncate
 from .delta import Op, apply, parse_ops, validate
 from .delta import diff as clause_diff
-from .episode import Episode
+from .episode import Episode, eligible_evidence
 from .policy import WritePolicy
 from .retrieval import EmbedFn, Retriever, default_retriever, rank_items
 from .rewriters import HintRewriter, Rewriter
@@ -33,6 +33,7 @@ EVENT_LOG_LEVELS: dict[str, int] = {
     # memory content changed
     "create": logging.INFO, "rewrite": logging.INFO, "manual": logging.INFO, "rollback": logging.INFO,
     "archive": logging.INFO, "unarchive": logging.INFO, "prune": logging.INFO,
+    "review_requested": logging.INFO, "review_rejected": logging.INFO,
     # something went wrong, or a gate held a write back
     "prediction_error": logging.INFO, "blocked": logging.INFO, "declined": logging.INFO,
     "conflict": logging.INFO, "rewrite_deferred": logging.INFO, "invalid_edit": logging.WARNING,
@@ -46,7 +47,8 @@ attached as ``record.relock_event`` only when DEBUG is enabled, since payloads c
 
 _REASON_KEYS = ("reason", "error", "observed")
 
-KEEP_EVENTS = ("create", "rewrite", "manual", "rollback", "archive", "unarchive", "prune")
+KEEP_EVENTS = ("create", "rewrite", "manual", "rollback", "archive", "unarchive", "prune",
+               "review_requested", "review_rejected")
 """Event types :meth:`Memory.prune` keeps by default: every change to memory content."""
 
 _CHANGE_WINDOW_S = 120.0
@@ -199,7 +201,10 @@ class Memory:
 
     # ------------------------------------------------------------------ internals
     def _emit(self, type_: str, **kw: Any) -> None:
-        ev = self.store.add_event(type_, **kw)
+        self._publish(self.store.add_event(type_, **kw))
+
+    def _publish(self, ev: dict[str, Any]) -> None:
+        """Notify observers only after the transaction containing the event committed."""
         _log_event(ev)
         if self.on_event is not None:
             try:
@@ -209,7 +214,7 @@ class Memory:
                 n = self._hook_failures
                 if n == 1 or n % 1000 == 0:
                     log.warning("relock on_event hook raised on a %r event (%d failure(s) so far); the event is "
-                                "still in the ledger. Further failures are logged every 1000th.", type_, n,
+                                "still in the ledger. Further failures are logged every 1000th.", ev["type"], n,
                                 exc_info=True)
 
     def _active_items(self) -> tuple[Item, ...]:
@@ -260,9 +265,13 @@ class Memory:
         if not ranked:
             return []
         # The cached items may carry old confidence counters; refresh just the hits.
-        fresh = self.store.counters([(item.id, item.version) for item, _ in ranked])
-        return [Hit(replace(item, **fresh[(item.id, item.version)]) if (item.id, item.version) in fresh else item,
-                    float(score), rank) for rank, (item, score) in enumerate(ranked)]
+        items = self._refresh_counters([item for item, _ in ranked])
+        return [Hit(item, float(ranked[rank][1]), rank) for rank, item in enumerate(items)]
+
+    def _refresh_counters(self, items: Sequence[Item]) -> list[Item]:
+        fresh = self.store.counters([(item.id, item.version) for item in items])
+        return [replace(item, **fresh[(item.id, item.version)]) if (item.id, item.version) in fresh else item
+                for item in items]
 
     def _register(self, ep: Episode) -> None:
         with self._open_lock:
@@ -324,14 +333,15 @@ class Memory:
             author=author,
             created_at=now(),
         )
+        event = self.store.make_event("create", item_id=item.id, version=1, data={
+            "key": key, "title": item.title, "clauses": [c.to_dict() for c in item.clauses]})
         try:
-            self.store.create_item(item)
+            self.store.create_item(item, event=event)
         except ConflictError:
             if exist_ok and key is not None:
                 return self._existing(key)
             raise
-        self._emit("create", item_id=item.id, version=1, data={"key": key, "title": item.title,
-                                                                "clauses": [c.to_dict() for c in item.clauses]})
+        self._publish(event)
         return item
 
     def _existing(self, key: str) -> Item:
@@ -359,8 +369,9 @@ class Memory:
         return self._ranked_hits(query, k)
 
     def archive(self, ref: str, archived: bool = True) -> None:
-        self.store.set_archived(ref, archived)
-        self._emit("archive" if archived else "unarchive", item_id=self.store.resolve(ref))
+        event = self.store.make_event("archive" if archived else "unarchive", item_id=self.store.resolve(ref))
+        self.store.set_archived(ref, archived, event=event)
+        self._publish(event)
 
     # ------------------------------------------------------------------ episodes
     def episode(self, task: str = "", *, policy: WritePolicy | None = None, **meta: Any) -> Episode:
@@ -412,11 +423,70 @@ class Memory:
                       clause_seq=seq, status="active", alpha=a, beta=b, confirmations=0, failures=0,
                       parent_version=current.version, superseded_by=None, change_kind=kind, delta=delta,
                       reason=reason or None, episode_id=None, evidence=(), author=actor, created_at=now())
-        self.store.commit_version(new, expected_current=current.version, stale_reason=f"{kind} to v{new.version}")
-        self._emit(kind, item_id=current.id, version=new.version, data={
+        event = self.store.make_event(kind, item_id=current.id, version=new.version, data={
             "from_version": current.version, "to_version": new.version, "reason": reason, "actor": actor,
             "changes": clause_diff(current.clauses, new.clauses), **extra})
+        self.store.commit_version(new, expected_current=current.version, stale_reason=f"{kind} to v{new.version}",
+                                  event=event)
+        self._publish(event)
         return new
+
+    # ------------------------------------------------------------------ review
+    def reviews(self) -> list[dict[str, Any]]:
+        """Outstanding proposals, oldest first. Each event id identifies one exact clause diff."""
+        return self.store.reviews()
+
+    def _review(self, review_id: str) -> dict[str, Any]:
+        if not isinstance(review_id, str) or not review_id.strip():
+            raise ValueError("an explicit review id is required")
+        rows = self.store.reviews(review_id)
+        if not rows:
+            raise ConflictError(f"no open review {review_id!r}; it may have been resolved or superseded")
+        return rows[0]
+
+    def approve(self, review_id: str, *, actor: str = "admin", reason: str = "") -> Item:
+        """Approve a specific staged edit as an operator. Never calls the rewriter again."""
+        review = self._review(review_id)
+        current = self.get(review["item_id"])
+        if current.archived or current.version != review["version"]:
+            raise ConflictError(f"{current.ref} changed or was archived during review")
+        data = review["data"]
+        ops = [Op(**op) for op in data["delta"]]  # already canonical, preserve the exact reviewed text
+        validate(current.clauses, ops, editable=set(data["editable"]) if data["editable"] else None,
+                 max_ops=data["max_ops"], max_clause_chars=data["max_clause_chars"])
+        clauses, seq = apply(current.clauses, ops, current.clause_seq)
+        if clause_diff(current.clauses, clauses) != data["changes"]:
+            raise ConflictError("the edit no longer matches the reviewed diff")
+        new, event = self._commit_rewrite(current, clauses, seq, review["episode_id"], data,
+                                          review_id=review_id, actor=actor, reason=reason)
+        self._publish(event)
+        return new
+
+    def reject(self, review_id: str, *, actor: str = "admin", reason: str = "") -> None:
+        """Cancel only this proposal's evidence, leaving the current version untouched."""
+        review = self._review(review_id)
+        event = self.store.make_event("review_rejected", episode_id=review["episode_id"], item_id=review["item_id"],
+                                      version=review["version"], data={"review_id": review_id, "actor": actor,
+                                                                      "reason": reason})
+        self.store.reject_review(review, event)
+        self._publish(event)
+
+    def _commit_rewrite(self, current: Item, clauses: tuple[Clause, ...], seq: int, episode_id: str,
+                        data: dict[str, Any], *, review_id: str | None = None, actor: str = "",
+                        reason: str = "") -> tuple[Item, dict[str, Any]]:
+        a, b = data["prior"]
+        new = replace(current, version=current.version + 1, clauses=clauses, clause_seq=seq,
+                      alpha=a, beta=b, confirmations=0, failures=0, parent_version=current.version,
+                      change_kind="reconsolidate", delta=data["delta"], reason=data["rationale"] or None,
+                      episode_id=episode_id, evidence=tuple(data["evidence"]), author=data["author"], created_at=now())
+        audit = {k: data[k] for k in ("delta", "changes", "evidence", "author", "rationale")}
+        if review_id:
+            audit.update(review_id=review_id, actor=actor, review_reason=reason)
+        event = self.store.make_event("rewrite", episode_id=episode_id, item_id=current.id, version=new.version,
+                                      data={**audit, "from_version": current.version, "to_version": new.version})
+        self.store.commit_version(new, expected_current=current.version, stale_reason=f"superseded by v{new.version}",
+                                  event=event, review_id=review_id)
+        return new, event
 
     def edit(self, ref: str, ops: Sequence[Op | dict[str, Any]], *, reason: str = "", actor: str = "admin") -> Item:
         """A deliberate human/admin edit. Bypasses evidence gates; still versioned and audited."""
@@ -448,7 +518,7 @@ class Memory:
     def pending(self, ref: str) -> dict[str, Any]:
         """Explain an item's write state: pending evidence vs. the threshold to rewrite it."""
         item = self.get(ref)
-        errs = self.store.errors(item.id, item.version, status="pending")
+        errs = eligible_evidence(self.store.errors(item.id, item.version, status="pending"), self.policy)
         blocked = self.store.errors(item.id, item.version, status="blocked")
         return {
             "item": item.ref,
@@ -457,7 +527,8 @@ class Memory:
             "evidence": round(sum(e["weight"] for e in errs), 4),
             "required": round(self.policy.required_evidence(item.confirmations), 4),
             "pending_errors": [{"id": e["id"], "weight": e["weight"], "source": e["source"],
-                                "class": e["error_class"], "observed": e["diff"].get("observed")} for e in errs],
+                                  "class": e["error_class"], "observed": e["diff"].get("observed"),
+                                  **({"review_id": e["resolved_ref"]} if e["resolved_ref"] else {})} for e in errs],
             "blocked_errors": [{"id": e["id"], "reason": e["reason"], "source": e["source"]} for e in blocked],
         }
 
@@ -470,7 +541,7 @@ class Memory:
         * Items and versions are never deleted, so every version, its delta, reason, author and
           evidence ids stay; so do events of the ``keep_events`` types (content changes).
         * An episode goes (with its retrievals, expectations, errors and events) only if no
-          version was written in it and none of its errors is or may become evidence.
+          version was written in it, it has no open review and none of its errors is or may become evidence.
         * Older episodes that must stay lose only per-call detail nothing cites: confirmed
           expectations and their ``expect`` / ``confirm`` events.
         * An episode still open but idle since the cutoff (its process died) is marked
@@ -493,6 +564,15 @@ class Memory:
 
     def stats(self) -> dict[str, int]:
         return self.store.stats()
+
+    def impact(self, ref: str | None = None, *, min_samples: int = 5) -> dict[str, Any]:
+        """Compare active rewrites with their parents using durable per-version outcome counts."""
+        from .impact import summarize
+
+        if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 1:
+            raise ValueError("min_samples must be a positive integer")
+        item_id = self.store.resolve(ref) if ref is not None else None
+        return summarize(self.store.rewrite_counts(item_id), min_samples)
 
     # ------------------------------------------------------------------ tool instrumentation
     def wrap(self, fn: F | None = None, *, name: str | None = None, items: Sequence[str] | None = None) -> Any:
@@ -536,7 +616,11 @@ class Memory:
                 return None, []
 
         def failed(ep: Episode | None, exps: list[Any], e: BaseException) -> None:
-            if ep is not None and not is_control_flow(e):  # an interrupt or cancel isn't an outcome
+            if ep is None:
+                return
+            if is_control_flow(e):  # leave interrupted predictions available for a retry
+                ep._release_bindings(exps)
+            else:
                 ep._observe_quietly(exps, error=e)
 
         call = None if inspect.isroutine(fn) else type(fn).__call__  # a callable object's method

@@ -38,6 +38,39 @@ def test_export_rewrite_records(tmp_path):
     mem.close()
 
 
+def test_export_refuses_the_live_sqlite_ledger_and_sidecars(tmp_path, capsys):
+    db = tmp_path / "my ledger.db"
+    with rl.Memory(db.as_uri()) as mem:
+        _learn(mem)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            with pytest.raises(ValueError, match="SQLite"):
+                export_jsonl(mem, str(db) + suffix)
+        assert mem.get("f").version == 2
+    assert main(["--db", str(db), "export", str(db)]) == 1
+    assert "SQLite" in capsys.readouterr().err
+    with rl.Memory(db) as mem:
+        assert mem.get("f").version == 2
+
+
+def test_export_failure_preserves_the_previous_dataset(tmp_path, monkeypatch):
+    from relock_memory import export
+
+    def interrupted(memory):
+        yield {"partial": True}
+        raise rl.StoreError("disconnected")
+
+    target = tmp_path / "training.jsonl"
+    target.write_text("previous\n", encoding="utf-8")
+    with rl.Memory(":memory:") as mem:
+        with monkeypatch.context() as mp:
+            mp.setattr(export, "rewrite_records", interrupted)
+            with pytest.raises(rl.StoreError):
+                export_jsonl(mem, str(target))
+        assert target.read_text(encoding="utf-8") == "previous\n"
+        assert list(tmp_path.iterdir()) == [target]
+        assert export_jsonl(mem, str(target)) == 0 and target.read_bytes() == b""
+
+
 # ---------------------------------------------------------------- CLI
 def test_cli_roundtrip(tmp_path, capsys):
     db = str(tmp_path / "cli.db")

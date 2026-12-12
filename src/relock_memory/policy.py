@@ -69,6 +69,8 @@ class WritePolicy:
     """When a wrapped tool runs, also attribute its outcome to recalled items that declare no tools."""
 
     new_version_prior: tuple[float, float] = (1.0, 1.0)
+    require_review: bool = False
+    """Hold validated rewrites for an operator to approve or reject."""
 
     def __post_init__(self) -> None:
         # Coerce what is unambiguous ({"tool", "verifier"} -> a frozenset of Source) and refuse
@@ -81,6 +83,18 @@ class WritePolicy:
         except (TypeError, ValueError):
             raise ValueError(f"trusted_sources must be sources from {[s.value for s in Source]}, "
                              f"not {self.trusted_sources!r}") from None
+        for name in ("require_authenticated_user", "block_transient", "authoritative_users",
+                     "attribute_undeclared", "require_review"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"WritePolicy.{name} must be a boolean")
+        for name, enum in (("source_weights", Source), ("class_weights", ErrorClass)):
+            weights = {}
+            for key, value in getattr(self, name).items():
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(value) or value < 0):
+                    raise ValueError(f"WritePolicy.{name} needs finite, non-negative weights")
+                weights[enum(key)] = float(value)
+            object.__setattr__(self, name, weights)
         for name in ("min_evidence", "inertia", "confirmation_cancels"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
@@ -112,7 +126,7 @@ class WritePolicy:
         if cls is ErrorClass.TRANSIENT and self.block_transient:
             return Admission(False, 0.0, "transient error (says nothing about the procedure)")
         weight = self.source_weights.get(signal.source, 1.0) * self.class_weights.get(cls, 0.5)
-        if weight <= 0:
+        if not math.isfinite(weight) or weight <= 0:
             return Admission(False, 0.0, f"zero weight for {signal.source.value}/{cls.value}")
         authoritative = (
             signal.source is Source.USER and self.authoritative_users and signal.authenticated

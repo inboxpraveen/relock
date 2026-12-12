@@ -1,5 +1,8 @@
 # The MCP server
 
+Use `relock mcp --require-review` to [queue changes for human approval](production.md#review-changes-before-rollout).
+The agent cannot approve proposals through MCP.
+
 `relock mcp` serves relock over the Model Context Protocol, so Claude Code, Cursor, VS Code, the
 OpenAI Agents SDK, LangGraph, PydanticAI and any other MCP client can use it with configuration
 only.

@@ -92,6 +92,21 @@ def _fail(source, **error):
     return {"tool": "get_orders", "ok": False, "source": source, "error": error}
 
 
+def test_http_review_only_returns_a_reference_to_the_operator_queue(tmp_path):
+    api = _Api(tmp_path / "review.db", policy=rl.WritePolicy.eager().with_(require_review=True))
+    try:
+        eid = _open(api)
+        status, response, _ = api.call("POST", f"/v1/episodes/{eid}/tool-result",
+                                       _fail("tool", message="invalid", status=422, correction=FIX))
+        obs, = response["observations"]
+        assert status == 200 and obs["verdict"] == "review"
+        assert obs["delta"] is None and api.mem.get("orders.fetch").version == 1
+        api.mem.approve(obs["review_id"])
+        assert api.call("GET", "/v1/items/orders.fetch")[1]["version"] == 2
+    finally:
+        api.stop()
+
+
 # ---------------------------------------------------------------- 1. verifier error fields
 @pytest.mark.parametrize("source", ["tool", "verifier"])
 def test_detail_trusted_false_withholds_text_for_every_trusted_source(tmp_path, source):

@@ -14,6 +14,7 @@ from typing import Any
 from . import __version__
 from .delta import diff as clause_diff
 from .memory import KEEP_EVENTS, Memory
+from .policy import WritePolicy
 from .stores import SQLiteStore
 from .types import Item, RelockError
 
@@ -109,6 +110,39 @@ def cmd_history(args: argparse.Namespace, mem: Memory) -> int:
 
 def cmd_pending(args: argparse.Namespace, mem: Memory) -> int:
     _out(mem.pending(args.ref))
+    return 0
+
+
+def cmd_reviews(args: argparse.Namespace, mem: Memory) -> int:
+    rows = mem.reviews()
+    if args.json:
+        _out(rows)
+        return 0
+    if not rows:
+        print("(no open reviews)")
+    for row in rows:
+        d = row["data"]
+        state = " [archived]" if row["archived"] else ""
+        print(f"{row['id']}  {d['ref']} v{row['version']}{state}  by {d['author']}  "
+              f"{len(d['evidence'])} error(s)  {row['at']}")
+        if row["waiting_errors"]:
+            print(f"  {row['waiting_errors']} other pending error(s) will become stale on approval")
+        for change in d["changes"]:
+            for field, prefix in (("old", "-"), ("new", "+")):
+                if field in change:
+                    print(f"  {prefix} ({change['id']}) {change[field]!r}")
+        if d["rationale"]:
+            print(f"    reason: {d['rationale']!r}")
+    return 0
+
+
+def cmd_review(args: argparse.Namespace, mem: Memory) -> int:
+    if args.cmd == "approve":
+        item = mem.approve(args.review_id, actor=args.actor, reason=args.reason)
+        print(f"approved {args.review_id}: {item.ref} v{item.version}")
+    else:
+        mem.reject(args.review_id, actor=args.actor, reason=args.reason)
+        print(f"rejected {args.review_id}")
     return 0
 
 
@@ -256,6 +290,21 @@ def cmd_stats(args: argparse.Namespace, mem: Memory) -> int:
     return 0
 
 
+def cmd_impact(args: argparse.Namespace, mem: Memory) -> int:
+    from .impact import render_html, render_text
+
+    report = mem.impact(args.item, min_samples=args.min_samples)
+    if args.json:
+        _out(report)
+    elif args.html:
+        with open(args.html, "x", encoding="utf-8") as f:
+            f.write(render_html(report))
+        print(f"wrote {args.html}")
+    else:
+        print(render_text(report))
+    return int(args.fail_on_regression and report["counts"]["worse"] > 0)
+
+
 def cmd_export(args: argparse.Namespace, mem: Memory) -> int:
     from .export import export_jsonl
 
@@ -279,6 +328,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
     _load_server_class()  # without the mcp extra, fail before touching the database
     serve(args.db, transport=args.transport, rewriter=_llm_rewriter(args), verifiers=verifiers,
+          policy=WritePolicy(require_review=args.require_review),
           verifier_timeout=args.verifier_timeout, verifier_cwd=args.cwd,
           trust_agent_reports=args.trust_agent_reports,
           trust_verifier_output=not args.untrusted_verifier_output,
@@ -292,6 +342,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     token = os.environ.get("RELOCK_TOKEN") or None
     port = _env_port() if args.port is None else args.port
     serve(args.db, host=args.host, port=port, token=token, rewriter=_llm_rewriter(args),
+          policy=WritePolicy(require_review=args.require_review),
           idle_timeout=args.idle_timeout or None, k=args.k)
     return 0
 
@@ -349,6 +400,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("pending", cmd_pending, "Explain pending evidence vs. the rewrite threshold.")
     sp.add_argument("ref")
+    sp.add_argument("--require-review", action="store_true", help="include evidence held for operator review")
+
+    sp = add("reviews", cmd_reviews, "List proposals awaiting review, with clause diffs.")
+    sp.add_argument("--json", action="store_true")
+    for name in ("approve", "reject"):
+        sp = add(name, cmd_review, f"{name.capitalize()} a proposal by its review id.")
+        sp.add_argument("review_id")
+        sp.add_argument("--actor", default=os.environ.get("USER") or os.environ.get("USERNAME") or "admin")
+        sp.add_argument("--reason", default="")
 
     sp = add("rollback", cmd_rollback, "Restore an earlier version (as a new version).")
     sp.add_argument("ref")
@@ -388,6 +448,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
 
     add("stats", cmd_stats, "Ledger counters.")
+    sp = add("impact", cmd_impact, "Compare failure rates before and after each active rewrite.")
+    sp.add_argument("--item", help="only this item id or key")
+    sp.add_argument("--min-samples", type=_positive_int, default=5, help="minimum outcomes on each side (default 5)")
+    sp.add_argument("--fail-on-regression", action="store_true", help="exit 1 for any higher sampled failure rate")
+    output = sp.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true")
+    output.add_argument("--html", metavar="FILE", help="create an offline HTML report in a new file")
     sp = add("export", cmd_export, "Export rewrite traces as JSONL (SFT / preference pairs).")
     sp.add_argument("out")
 
@@ -421,6 +488,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="re-lock an episode after this many idle seconds (0 disables; default 1800)")
     serve_p.add_argument("-k", type=int, default=3, help="default items per recall")
     for target in (sp, serve_p):
+        target.add_argument("--require-review", action="store_true",
+                            help="queue proposed rewrites for operator approval with relock reviews")
         target.add_argument("--llm-base-url", default=os.environ.get("RELOCK_LLM_BASE_URL"),
                             help="OpenAI-compatible endpoint for the LLM rewriter (default: hint rewriter)")
         target.add_argument("--llm-model", default=os.environ.get("RELOCK_LLM_MODEL"))
@@ -445,7 +514,7 @@ def _run(args: argparse.Namespace) -> int:
         return cmd_mcp(args)
     if getattr(args, "serve", False):
         return cmd_serve(args)
-    mem = Memory(args.db)
+    mem = Memory(args.db, policy=WritePolicy(require_review=getattr(args, "require_review", False)))
     try:
         return int(args.fn(args, mem) or 0)
     finally:

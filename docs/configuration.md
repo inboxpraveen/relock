@@ -28,6 +28,7 @@ relock.WritePolicy(
     max_rewrites_per_item_per_episode=1,
     attribute_undeclared=False,  # also attribute tool outcomes to recalled items that list no tools
     authoritative_users=True,    # authenticated user corrections skip the evidence threshold
+    require_review=False,        # True holds validated edits for an operator
 )
 ```
 
@@ -43,6 +44,12 @@ Change one field of any policy with `policy.with_(min_evidence=1.0)`. Set a poli
 agent with `mem.episode(task, policy=...)` or `Toolkit(mem, policy=...)`. A setting that makes no
 sense, such as a negative threshold, an unknown `rewrite_on` or an unknown source name, raises
 `ValueError` when the policy is built.
+
+On a shared ledger each episode checks pending evidence against its own policy. Only signals
+both policies admit count, at the lower weight. Both must grant authority for a correction to
+skip the threshold. Evidence collected for review cannot trigger automatic writes. Versions
+and counters remain shared. Use separate databases for independent trust domains.
+See [review changes before rollout](production.md#review-changes-before-rollout).
 
 **Evidence and weights.** A failure counts with weight `source_weight * class_weight`. Tools and
 verifiers weigh 1 and authenticated users 2. Programmatic and semantic errors weigh 1, unknown
@@ -143,3 +150,7 @@ Every rewrite is a labelled example. `relock export traces.jsonl` writes:
 
 That is the raw material for distilling a rewriter, or for consolidating corrections into model
 weights.
+
+The prompt and evidence summaries withhold untrusted prediction and error text. The export
+still includes procedure content, trusted task descriptions, accepted edits and rationale.
+Review those before sharing a dataset. The underlying ledger retains raw evidence for audit.

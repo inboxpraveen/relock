@@ -80,7 +80,8 @@ Errors are JSON, `{"error": {"code": "...", "message": "..."}}`, with these stat
 - `429`: too many open episodes; close some first;
 - `500`: an unexpected server error;
 - `501`: an unsupported `Transfer-Encoding`;
-- `503`: the database is unavailable; retry later. The details are logged, not sent.
+- `503` means the server or database is unavailable. Retry reads later. A failed connection
+  during commit leaves the write outcome uncertain. Check the ledger before repeating a write.
 
 ## Trust
 
@@ -99,6 +100,10 @@ Errors are JSON, `{"error": {"code": "...", "message": "..."}}`, with these stat
   reverse proxy that terminates TLS, so the token never crosses a network in clear text.
 
 ## Deployment
+
+For supervised changes start `relock serve --require-review`. A validated proposal returns
+`"verdict": "review"` and a `review_id`. Continue using the current version until approval.
+An operator can [review it](production.md#review-changes-before-rollout) against the same ledger.
 
 - **Storage:** SQLite by default (`--db` or `RELOCK_DB`). For Postgres, set
   `RELOCK_DB=postgresql://...`; the image includes the driver. `RELOCK_PG_POOL_SIZE` sets the

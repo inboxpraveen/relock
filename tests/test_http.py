@@ -204,7 +204,6 @@ def test_refuses_public_bind_without_token():
 def test_committed_openapi_matches_the_server():
     committed = json.loads(Path(__file__).resolve().parents[1].joinpath("docs", "openapi.json").read_text("utf-8"))
     current = openapi()
-    committed["info"]["version"] = current["info"]["version"]  # the version moves with every release
     assert committed == current, "regenerate with: python -m relock_memory.integrations.http > docs/openapi.json"
 
 

@@ -9,12 +9,14 @@ export interface Item {
 export interface Decision {
   expectation_id: string; matched: boolean; verdict: string; reason: string;
   version: number; new_version: number | null; evidence: number; required: number;
+  review_id?: string;
 }
 export interface ToolError {
   message?: string;
   correction?: string; // the rule that would have been right; drives the rewrite
   status?: number;     // HTTP status of the failed call; 408/425/429/5xx are transient
   transient?: boolean;
+  detail_trusted?: boolean;
 }
 
 export class RelockError extends Error {

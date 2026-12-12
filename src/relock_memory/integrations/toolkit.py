@@ -120,8 +120,9 @@ class Toolkit:
             self.memory._ctx.set(own)
             return own
 
-    def _open_own(self, task: str) -> Episode:
-        own = self.memory.episode(task, policy=self.policy)
+    def _open_own(self, task: str, *, agent_task: bool = False) -> Episode:
+        meta = {"_relock_task_source": "agent"} if agent_task else {}
+        own = self.memory.episode(task, policy=self.policy, **meta)
         own._owner = self
         self._own = own
         return own
@@ -130,7 +131,7 @@ class Toolkit:
         """Start a fresh memory episode for a new task. Returns the episode id."""
         with self._lock:
             self.end_episode()
-            own = self._open_own(task or self.task or "toolkit session")
+            own = self._open_own(task or self.task or "toolkit session", agent_task=bool(task))
             self.memory._ctx.set(own)
             self._last_used = time.monotonic()
             return own.id

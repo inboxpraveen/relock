@@ -24,9 +24,10 @@ relock [--db DB] [--log-level LEVEL] <command> ...
 relock ls [--all] [--json]                   # active items, with confidence and counters
 relock show orders.fetch [--version 1] [--json]
 relock history orders.fetch [--json]         # every version, as clause diffs
-relock pending orders.fetch                  # pending evidence vs. the rewrite threshold, and what was blocked
+relock pending orders.fetch [--require-review]  # evidence vs. the rewrite threshold, and what was blocked
 relock events [--item REF] [--episode ID] [--type TYPE] [--limit 50] [--json]   # --limit >= 1
 relock stats                                 # row counts, to watch growth
+relock impact [--item REF] [--min-samples 5] [--json | --html FILE] [--fail-on-regression]
 ```
 
 An item is referred to by its key (`orders.fetch`) or its id (`itm_...`). `relock pending`
@@ -47,6 +48,21 @@ $ relock pending orders.fetch
 `relock events` is the audit log: recalls, predictions, confirmations, blocked signals with their
 reasons, rewrites and conflicts. `--type` filters by event type, for example `--type blocked` or
 `--type rewrite`.
+
+## Review proposed changes
+
+```
+relock reviews [--json]
+relock approve REVIEW_ID [--actor NAME] [--reason TEXT]
+relock reject REVIEW_ID [--actor NAME] [--reason TEXT]
+```
+
+Use `--require-review` on `serve` or `mcp` to hold changes until an operator approves them.
+Pass the same flag to `pending` to include held evidence, even before it reaches the threshold.
+Reserved errors include a `review_id`. In `reviews --json`, `waiting_errors` counts other pending
+errors on the same version that approval would make stale.
+See [review and rollout](production.md#review-changes-before-rollout) and
+[how to interpret the impact report](production.md#measure-rewrite-outcomes).
 
 ## Change memory by hand
 
@@ -83,11 +99,14 @@ can't see episodes that other processes hold open. Ages under one hour therefore
 `--dry-run` never does. Content changes (create, rewrite, edits, rollbacks, archiving) are always
 kept. See [retention](production.md#growth-and-retention).
 
+`export` replaces an existing dataset after writing all records. The active SQLite database
+and its journal files cannot be used as export destinations.
+
 ## Servers and benchmarks
 
 ```
-relock serve [--host 127.0.0.1] [--port 8765] [--idle-timeout 1800] [-k 3]
-relock mcp --verifier tests="pytest -q" [--cwd DIR] [--allow-teach] [--trust-agent-reports] [--untrusted-verifier-output]
+relock serve [--host 127.0.0.1] [--port 8765] [--idle-timeout 1800] [-k 3] [--require-review]
+relock mcp --verifier tests="pytest -q" [--cwd DIR] [--allow-teach] [--trust-agent-reports] [--untrusted-verifier-output] [--require-review]
 relock bench [--mode structural|behavioral|both] [--out DIR]
 ```
 

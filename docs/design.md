@@ -42,7 +42,8 @@ close()                                # re-lock; open expectations -> void
 1. The item is labile in this episode.
 2. The item's current version equals the version this episode recalled. Otherwise the result is
    `CONFLICT`: someone else rewrote it, so this evidence is about a version that no longer exists.
-3. Pending evidence for the current version satisfies
+3. Pending evidence is checked again under the acting policy. Only evidence admitted both
+   times counts, at the lower weight. Authority must hold under both policies. The sum satisfies
    `sum(weight) >= min_evidence + inertia * ln(1 + confirmations)`. An authenticated user
    correction is authoritative and skips this check.
 4. Fewer than `max_rewrites_per_item_per_episode` rewrites have happened (default 1, which
@@ -56,18 +57,24 @@ close()                                # re-lock; open expectations -> void
    - no clause exceeds `max_clause_chars`;
    - the item keeps at least one clause;
    - the delta is not a no-op, and leaves no two identical clauses that weren't there before.
-7. A compare-and-swap commit:
+7. With `require_review=True`, the episode records the validated proposal as a
+   `review_requested` event and reserves its pending errors by setting their `resolved_ref`
+   to the event id in the same transaction. No version changes. A trusted operator can later
+   approve that exact diff or reject its evidence. Approval is an administrative action on
+   the stored proposal, independent of the closed episode. See [review](production.md#review-changes-before-rollout).
+8. Automatic changes and approved proposals use a compare-and-swap commit:
    ```
-   UPDATE items SET current_version = new WHERE id = ? AND current_version = old
+   UPDATE items SET current_version = new WHERE id = ? AND current_version = old AND archived = false
    ```
    followed by superseding the old version, inserting the new one, marking the evidence
-   `consumed` and marking any other pending errors on the old version `stale`, all in one
-   transaction. If any of the evidence is no longer pending (another process cancelled or used
+   `consumed`, marking any other pending errors on the old version `stale` and recording the
+   rewrite event in one transaction. If any of the evidence is no longer pending or its
+   reservation changed (another process cancelled or used
    it), the whole commit rolls back and the result is `CONFLICT`. An error stored against a
    version that was already superseded is stored `stale`. A partial unique index `(item_id) WHERE status = 'active'` makes a second active
    version impossible even under bugs or concurrent writers.
 
-After a rewrite the item stays labile in the same episode at its new version, so the agent can
+After an automatic rewrite the item stays labile in the same episode at its new version, so the agent can
 re-read it (`ep.get(item)`) and retry within the same task.
 
 ## Admission (trust gate)
@@ -153,7 +160,10 @@ their text. Implementations:
   On failure it falls back to `HintRewriter` (pass `fallback=None` for none).
 - `CallableRewriter(fn)`: any function returning ops.
 
-A rewriter sees at most the 20 most recent pending errors; a rewrite consumes all of them.
+A rewriter sees at most the 20 most recent eligible errors. A rewrite consumes the full set
+used for the decision. Tool names from agent predictions and tasks supplied to
+`Toolkit.begin_episode` (including MCP) are withheld unless the policy trusts the agent.
+Application-supplied episode tasks are trusted.
 
 ## Storage schema
 

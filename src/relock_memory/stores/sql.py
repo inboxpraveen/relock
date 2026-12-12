@@ -398,7 +398,7 @@ class SQLStore:
             dumps(list(item.evidence)), item.author, item.created_at or now(),
         )
 
-    def create_item(self, item: Item) -> Item:
+    def create_item(self, item: Item, *, event: dict[str, Any] | None = None) -> Item:
         with self._tx() as cur:
             if item.key is not None:
                 self._exec(cur, "SELECT id FROM relock_items WHERE key = ?", (item.key,))
@@ -410,6 +410,8 @@ class SQLStore:
             self._exec(cur, f"INSERT INTO relock_versions ({_VERSION_COLS}) VALUES ({', '.join('?' * 23)})",
                        self._version_params(item))
             self._bump(cur, item.id)
+            if event is not None:
+                self._insert_event(cur, event)
         return item
 
     def _select_versions(self, where: str) -> str:
@@ -463,45 +465,52 @@ class SQLStore:
             self._exec(cur, self._select_versions("v.item_id = ?") + " ORDER BY v.version", (item_id,))
             return [self._item_from(r) for r in self._rows(cur)]
 
-    def commit_version(self, new: Item, *, expected_current: int, stale_reason: str) -> Item:
+    def commit_version(self, new: Item, *, expected_current: int, stale_reason: str,
+                       event: dict[str, Any] | None = None, review_id: str | None = None) -> Item:
         """Atomically supersede ``expected_current`` with ``new`` (compare-and-swap).
 
         Pending errors against the superseded version are marked ``stale`` unless
-        they were consumed as evidence for this rewrite (the caller does that).
+        they were consumed as evidence for this rewrite. Evidence reserved for a
+        review can only be consumed by that exact approval.
         """
         with self._tx() as cur:
             self._exec(cur, "UPDATE relock_items SET current_version = ?, updated_at = ? "
-                            "WHERE id = ? AND current_version = ?",
-                       (new.version, now(), new.id, expected_current))
+                            "WHERE id = ? AND current_version = ? AND archived = ?",
+                       (new.version, now(), new.id, expected_current,
+                        False if new.change_kind == "reconsolidate" else new.archived))
             if cur.rowcount != 1:
-                raise ConflictError(f"{new.id} is no longer at version {expected_current}")
+                raise ConflictError(f"{new.id} is no longer at version {expected_current} or its archive state changed")
+            if new.change_kind == "reconsolidate" and review_id is None:
+                # A review can arrive while an automatic rewriter is running.
+                self._require_no_review(cur, new.id, expected_current)
             self._exec(cur, "UPDATE relock_versions SET status = 'superseded', superseded_by = ? "
                             "WHERE item_id = ? AND version = ?", (new.version, new.id, expected_current))
             self._exec(cur, f"INSERT INTO relock_versions ({_VERSION_COLS}) VALUES ({', '.join('?' * 23)})",
                        self._version_params(new))
             if new.evidence:
-                evidence = list(dict.fromkeys(new.evidence))
-                marks = ", ".join("?" * len(evidence))
-                self._exec(cur, f"UPDATE relock_errors SET status = 'consumed', resolved_ref = ? "
-                                f"WHERE status = 'pending' AND id IN ({marks})", (f"v{new.version}", *evidence))
-                if cur.rowcount != len(evidence):  # rolls the whole rewrite back
-                    raise ConflictError(f"{new.id}: its evidence changed while v{new.version} was being written "
-                                        "(another process cancelled or used it)")
+                self._transition_evidence(cur, new.id, expected_current, new.evidence, review_id,
+                                          "consumed", f"v{new.version}")
             self._exec(cur, "UPDATE relock_errors SET status = 'stale', reason = ? "
                             "WHERE item_id = ? AND version = ? AND status = 'pending'",
                        (stale_reason, new.id, expected_current))
             self._bump(cur, new.id)
+            if event is not None:
+                self._insert_event(cur, event)
         return new
 
     def counters(self, refs: Sequence[tuple[str, int]]) -> dict[tuple[str, int], dict[str, Any]]:
         """Current confidence counters for a few ``(item_id, version)`` pairs."""
         if not refs:
             return {}
-        cond = " OR ".join(["(item_id = ? AND version = ?)"] * len(refs))
+        rows = []
         with self._tx(write=False) as cur:
-            self._exec(cur, f"SELECT item_id, version, alpha, beta, confirmations, failures "
-                            f"FROM relock_versions WHERE {cond}", [x for ref in refs for x in ref])
-            rows = cur.fetchall()
+            # Large HTTP pages can exceed SQLite's expression depth and parameter limits.
+            for offset in range(0, len(refs), 400):
+                chunk = refs[offset:offset + 400]
+                cond = " OR ".join(["(item_id = ? AND version = ?)"] * len(chunk))
+                self._exec(cur, f"SELECT item_id, version, alpha, beta, confirmations, failures "
+                                f"FROM relock_versions WHERE {cond}", [x for ref in chunk for x in ref])
+                rows.extend(cur.fetchall())
         return {(r[0], int(r[1])): {"alpha": float(r[2]), "beta": float(r[3]), "confirmations": int(r[4]),
                                     "failures": int(r[5])} for r in rows}
 
@@ -514,17 +523,23 @@ class SQLStore:
     def bump_confidence(self, item_id: str, version: int, *, d_alpha: float = 0.0, d_beta: float = 0.0,
                         d_confirm: int = 0, d_fail: int = 0) -> None:
         with self._tx() as cur:
-            self._exec(cur, "UPDATE relock_versions SET alpha = alpha + ?, beta = beta + ?, "
-                            "confirmations = confirmations + ?, failures = failures + ? "
-                            "WHERE item_id = ? AND version = ?",
-                       (d_alpha, d_beta, d_confirm, d_fail, item_id, version))
+            self._bump_confidence(cur, item_id, version, d_alpha, d_beta, d_confirm, d_fail)
 
-    def set_archived(self, ref: str, archived: bool) -> None:
+    def _bump_confidence(self, cur: Any, item_id: str, version: int, d_alpha: float, d_beta: float,
+                         d_confirm: int, d_fail: int) -> None:
+        self._exec(cur, "UPDATE relock_versions SET alpha = alpha + ?, beta = beta + ?, "
+                        "confirmations = confirmations + ?, failures = failures + ? "
+                        "WHERE item_id = ? AND version = ?",
+                   (d_alpha, d_beta, d_confirm, d_fail, item_id, version))
+
+    def set_archived(self, ref: str, archived: bool, *, event: dict[str, Any] | None = None) -> None:
         item_id = self.resolve(ref)
         with self._tx() as cur:
             self._exec(cur, "UPDATE relock_items SET archived = ?, updated_at = ? WHERE id = ?",
                        (archived, now(), item_id))
             self._bump(cur, item_id)
+            if event is not None:
+                self._insert_event(cur, event)
 
     # ------------------------------------------------------------------ episodes
     def create_episode(self, episode_id: str, task: str, meta: dict[str, Any]) -> None:
@@ -590,29 +605,51 @@ class SQLStore:
         return r
 
     def resolve_expectation(self, expectation_id: str, *, matched: bool, outcome: dict[str, Any],
-                            signal: dict[str, Any]) -> None:
+                            signal: dict[str, Any], event: dict[str, Any] | None = None,
+                            error: dict[str, Any] | None = None, cancel: Sequence[str] = ()) -> None:
+        """Commit the observation, evidence, counters and audit entry as one unit."""
         with self._tx() as cur:
             self._exec(cur, "UPDATE relock_expectations SET status = ?, matched = ?, outcome = ?, signal = ?, "
-                            "resolved_at = ? WHERE id = ?",
+                            "resolved_at = ? WHERE id = ? AND status = 'open'",
                        ("confirmed" if matched else "violated", matched, dumps(outcome), dumps(signal), now(),
                         expectation_id))
+            if cur.rowcount != 1:
+                raise ConflictError(f"expectation {expectation_id} is no longer open")
+            if error is not None:
+                self._add_error(cur, error)
+                if error["status"] == "pending":
+                    self._bump_confidence(cur, error["item_id"], error["version"], 0.0, 1.0, 0, 1)
+            if event is not None:
+                if event["type"] == "confirm":
+                    # Lock items before counters, in the same order as a version commit.
+                    event["data"]["cancelled"] = self._set_error_status(
+                        cur, cancel, "cancelled", "later prediction confirmed (flake damping)", "pending")
+                    self._bump_confidence(cur, event["item_id"], event["version"], 1.0, 0.0, 1, 0)
+                self._insert_event(cur, event)
 
     # ------------------------------------------------------------------ prediction errors
     def add_error(self, e: dict[str, Any]) -> None:
         with self._tx() as cur:
-            self._exec(cur, "INSERT INTO relock_errors (id, expectation_id, episode_id, item_id, version, source, "
-                            "error_class, weight, authoritative, diff, status, reason, created_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (e["id"], e["expectation_id"], e["episode_id"], e["item_id"], e["version"], e["source"],
-                        e["error_class"], float(e["weight"]), bool(e.get("authoritative")), dumps(e["diff"]),
-                        e["status"], e.get("reason"), now()))
-            if e["status"] == "pending":
-                # Evidence against a version that a rewrite (in any process) already superseded can
-                # never be used; storing it as pending would keep it, and its episode, forever.
-                self._exec(cur, "UPDATE relock_errors SET status = 'stale', reason = ? WHERE id = ? AND NOT EXISTS "
-                                "(SELECT 1 FROM relock_items i WHERE i.id = ? AND i.current_version = ?)",
-                           (f"v{e['version']} was superseded before this error was stored", e["id"], e["item_id"],
-                            e["version"]))
+            self._add_error(cur, e)
+
+    def _add_error(self, cur: Any, e: dict[str, Any]) -> None:
+        if self.for_update and e["status"] == "pending":
+            # Serialize the version check with concurrent commits on Postgres. Otherwise
+            # both transactions can miss the other and leave superseded evidence pending.
+            self._exec(cur, "SELECT id FROM relock_items WHERE id = ?" + self.for_update, (e["item_id"],))
+        self._exec(cur, "INSERT INTO relock_errors (id, expectation_id, episode_id, item_id, version, source, "
+                        "error_class, weight, authoritative, diff, status, reason, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (e["id"], e["expectation_id"], e["episode_id"], e["item_id"], e["version"], e["source"],
+                    e["error_class"], float(e["weight"]), bool(e.get("authoritative")), dumps(e["diff"]),
+                    e["status"], e.get("reason"), now()))
+        if e["status"] == "pending":
+            # Evidence against a version that a rewrite (in any process) already superseded can
+            # never be used; storing it as pending would keep it, and its episode, forever.
+            self._exec(cur, "UPDATE relock_errors SET status = 'stale', reason = ? WHERE id = ? AND NOT EXISTS "
+                            "(SELECT 1 FROM relock_items i WHERE i.id = ? AND i.current_version = ?)",
+                       (f"v{e['version']} was superseded before this error was stored", e["id"], e["item_id"],
+                        e["version"]))
 
     def errors(self, item_id: str, version: int | None = None, status: str | None = None) -> list[dict[str, Any]]:
         where, params = ["item_id = ?"], [item_id]
@@ -634,10 +671,13 @@ class SQLStore:
     def errors_by_ids(self, ids: Sequence[str]) -> list[dict[str, Any]]:
         if not ids:
             return []
-        marks = ", ".join("?" * len(ids))
+        rows = []
         with self._tx(write=False) as cur:
-            self._exec(cur, f"SELECT * FROM relock_errors WHERE id IN ({marks}) ORDER BY created_at, id", tuple(ids))
-            rows = self._rows(cur)
+            for chunk in _chunks(list(dict.fromkeys(ids)), 500):
+                marks = ", ".join("?" * len(chunk))
+                self._exec(cur, f"SELECT * FROM relock_errors WHERE id IN ({marks})", chunk)
+                rows.extend(self._rows(cur))
+        rows.sort(key=lambda r: (r["created_at"], r["id"]))
         for r in rows:
             r["diff"] = loads(r["diff"])
             r["authoritative"] = bool(r["authoritative"])
@@ -653,27 +693,106 @@ class SQLStore:
         """
         if not ids:
             return []
-        marks = ", ".join("?" * len(ids))
-        guard, params = ("", ()) if only_from is None else (" AND status = ?", (only_from,))
         with self._tx() as cur:
-            self._exec(cur, f"SELECT id FROM relock_errors WHERE id IN ({marks}){guard} ORDER BY id{self.for_update}",
-                       (*ids, *params))
-            changed = {r[0] for r in cur.fetchall()}
-            if changed:
+            return self._set_error_status(cur, ids, status, reason, only_from)
+
+    def _set_error_status(self, cur: Any, ids: Sequence[str], status: str, reason: str | None,
+                          only_from: str | None) -> list[str]:
+        guard, params = ("", ()) if only_from is None else (" AND status = ?", (only_from,))
+        changed: set[str] = set()
+        for chunk in _chunks(ids, 500):
+            marks = ", ".join("?" * len(chunk))
+            # Match commit_version's lock order before touching any reserved errors.
+            if self.for_update:
+                self._exec(cur, f"SELECT id FROM relock_items WHERE id IN (SELECT item_id FROM relock_errors "
+                                f"WHERE id IN ({marks})) ORDER BY id{self.for_update}", chunk)
+            self._exec(cur, f"SELECT id, resolved_ref FROM relock_errors WHERE id IN ({marks}){guard} "
+                            f"ORDER BY id{self.for_update}",
+                       (*chunk, *params))
+            rows = cur.fetchall()
+            if rows:
+                changed.update(r[0] for r in rows)
                 self._exec(cur, f"UPDATE relock_errors SET status = ?, reason = ? WHERE id IN ({marks}){guard}",
-                           (status, reason, *ids, *params))
+                           (status, reason, *chunk, *params))
+                # Flake damping invalidates the whole proposal. Remaining errors may
+                # support a fresh proposal, but the old review id can never apply it.
+                for ref in {r[1] for r in rows if r[1] and r[1].startswith("evt_")}:
+                    self._exec(cur, "UPDATE relock_errors SET resolved_ref = NULL "
+                                    "WHERE status = 'pending' AND resolved_ref = ?", (ref,))
         return [i for i in ids if i in changed]
 
     # ------------------------------------------------------------------ events
-    def add_event(self, type_: str, *, episode_id: str | None = None, item_id: str | None = None,
-                  version: int | None = None, data: dict[str, Any] | None = None) -> dict[str, Any]:
-        ev = {"id": new_id("evt"), "at": now(), "type": type_, "episode_id": episode_id,
-              "item_id": item_id, "version": version, "data": data or {}}
+    @staticmethod
+    def make_event(type_: str, *, episode_id: str | None = None, item_id: str | None = None,
+                   version: int | None = None, data: dict[str, Any] | None = None) -> dict[str, Any]:
+        return {"id": new_id("evt"), "at": now(), "type": type_, "episode_id": episode_id,
+                "item_id": item_id, "version": version, "data": data or {}}
+
+    def _insert_event(self, cur: Any, ev: dict[str, Any]) -> None:
+        self._exec(cur, "INSERT INTO relock_events (id, at, type, episode_id, item_id, version, data) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (ev["id"], ev["at"], ev["type"], ev["episode_id"], ev["item_id"], ev["version"], dumps(ev["data"])))
+
+    def add_event(self, type_: str, **kw: Any) -> dict[str, Any]:
+        ev = self.make_event(type_, **kw)
         with self._tx() as cur:
-            self._exec(cur, "INSERT INTO relock_events (id, at, type, episode_id, item_id, version, data) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                       (ev["id"], ev["at"], type_, episode_id, item_id, version, dumps(ev["data"])))
+            self._insert_event(cur, ev)
         return ev
+
+    # A review is an immutable event. The pending errors reserved for it point
+    # to that event in resolved_ref until approval, rejection or invalidation.
+    def _transition_evidence(self, cur: Any, item_id: str, version: int, ids: Sequence[str],
+                             review_id: str | None, status: str, ref: str, reason: str | None = None) -> None:
+        guard = "resolved_ref IS NULL" if review_id is None else "resolved_ref = ?"
+        params = () if review_id is None else (review_id,)
+        for chunk in _chunks(ids, 500):
+            marks = ", ".join("?" * len(chunk))
+            self._exec(cur, f"UPDATE relock_errors SET status = ?, resolved_ref = ?, reason = COALESCE(?, reason) "
+                            f"WHERE item_id = ? AND version = ? AND status = 'pending' AND {guard} AND id IN ({marks})",
+                       (status, ref, reason, item_id, version, *params, *chunk))
+            if cur.rowcount != len(chunk):
+                raise ConflictError(f"{item_id}: evidence changed or was already reviewed")
+
+    def _require_no_review(self, cur: Any, item_id: str, version: int) -> None:
+        self._exec(cur, "SELECT 1 FROM relock_errors WHERE item_id = ? AND version = ? "
+                        "AND status = 'pending' AND resolved_ref IS NOT NULL LIMIT 1", (item_id, version))
+        if cur.fetchone():
+            raise ConflictError(f"{item_id} already has an open review")
+
+    def request_review(self, event: dict[str, Any]) -> None:
+        item_id, version = event["item_id"], event["version"]
+        with self._tx() as cur:
+            self._exec(cur, "SELECT id FROM relock_items WHERE id = ? AND current_version = ? AND archived = ?"
+                       + self.for_update, (item_id, version, False))
+            if not cur.fetchone():
+                raise ConflictError(f"{item_id} changed before review")
+            self._require_no_review(cur, item_id, version)
+            self._transition_evidence(cur, item_id, version, event["data"]["evidence"], None, "pending", event["id"])
+            self._insert_event(cur, event)
+
+    def reviews(self, review_id: str | None = None) -> list[dict[str, Any]]:
+        where = "AND e.id = ?" if review_id is not None else ""
+        with self._tx(write=False) as cur:
+            self._exec(cur, "SELECT e.*, i.archived, (SELECT COUNT(*) FROM relock_errors w "
+                            "WHERE w.item_id = e.item_id AND w.version = e.version AND w.status = 'pending' "
+                            "AND w.resolved_ref IS NULL) AS waiting_errors "
+                            "FROM relock_events e JOIN relock_items i ON i.id = e.item_id "
+                            f"WHERE e.type = 'review_requested' {where} AND i.current_version = e.version "
+                            "AND EXISTS (SELECT 1 FROM relock_errors r WHERE r.item_id = e.item_id "
+                            "AND r.version = e.version AND r.status = 'pending' AND r.resolved_ref = e.id) "
+                            "ORDER BY e.at, e.id", () if review_id is None else (review_id,))
+            rows = self._rows(cur)
+        for row in rows:
+            row["at"], row["data"], row["archived"] = ts(row["at"]), loads(row["data"]), bool(row["archived"])
+        return rows
+
+    def reject_review(self, review: dict[str, Any], event: dict[str, Any]) -> None:
+        with self._tx() as cur:
+            if self.for_update:
+                self._exec(cur, "SELECT id FROM relock_items WHERE id = ?" + self.for_update, (review["item_id"],))
+            self._transition_evidence(cur, review["item_id"], review["version"], review["data"]["evidence"],
+                                      review["id"], "cancelled", review["id"], "rejected in review")
+            self._insert_event(cur, event)
 
     def events(self, *, item_id: str | None = None, episode_id: str | None = None, type_: str | None = None,
                limit: int = 100) -> list[dict[str, Any]]:
@@ -722,10 +841,13 @@ class SQLStore:
     # ------------------------------------------------------------------ retention
     # An episode's audit detail may go only if nothing depends on it: no version was written in it
     # and none of its errors is evidence a version cites (consumed) or may still cite (pending).
-    # Rewrites mark their evidence consumed and the rest stale in one transaction, so an episode
-    # that is unreferenced now can't become referenced once it has ended.
+    # A close-time review may rely entirely on earlier episodes' evidence. Its own
+    # event and task must survive until the reservation ends, even with keep_events=().
     _UNREFERENCED = ("NOT EXISTS (SELECT 1 FROM relock_versions v WHERE v.episode_id = e.id) AND NOT EXISTS "
-                     "(SELECT 1 FROM relock_errors r WHERE r.episode_id = e.id AND r.status IN ('pending', 'consumed'))")
+                     "(SELECT 1 FROM relock_errors r WHERE r.episode_id = e.id AND r.status IN ('pending', 'consumed')) "
+                     "AND NOT EXISTS (SELECT 1 FROM relock_events x JOIN relock_errors r ON r.item_id = x.item_id "
+                     "AND r.version = x.version AND r.status = 'pending' AND r.resolved_ref = x.id "
+                     "WHERE x.episode_id = e.id AND x.type = 'review_requested')")
     _STALE_OPEN = ("(e.status = 'open' AND e.started_at < ? AND NOT EXISTS "
                    "(SELECT 1 FROM relock_events x WHERE x.episode_id = e.id AND x.at >= ?))")
     _ROUTINE_EVENTS = ("expect", "confirm", "confirm_ignored")
@@ -831,6 +953,20 @@ class SQLStore:
         return counts
 
     # ------------------------------------------------------------------ export
+    def rewrite_counts(self, item_id: str | None = None) -> list[dict[str, Any]]:
+        """One snapshot of live rewrites and their parent counters. Avoid loading prompts or errors."""
+        where = "AND i.id = ?" if item_id else ""
+        with self._tx(write=False) as cur:
+            self._exec(cur, "SELECT i.id AS item_id, i.key, v.version, v.parent_version, v.created_at, "
+                            "p.confirmations AS before_ok, p.failures AS before_fail, "
+                            "v.confirmations AS after_ok, v.failures AS after_fail "
+                            "FROM relock_items i JOIN relock_versions v "
+                            "ON v.item_id = i.id AND v.version = i.current_version "
+                            "JOIN relock_versions p ON p.item_id = i.id AND p.version = v.parent_version "
+                            f"WHERE i.archived = ? AND v.change_kind = 'reconsolidate' {where} "
+                            "ORDER BY v.created_at DESC, i.id", (False, item_id) if item_id else (False,))
+            return self._rows(cur)
+
     def iter_rewrites(self) -> list[dict[str, Any]]:
         """Every reconsolidation with its parent version and evidence (for distillation datasets)."""
         with self._tx(write=False) as cur:

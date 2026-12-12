@@ -121,6 +121,24 @@ v2 [active] reconsolidate by hint at 2026-11-28T05:41:21.514296+00:00 (episode e
 [Getting started](docs/getting-started.md) walks through each step, and shows how to inspect,
 roll back, and let a model write the fixes.
 
+## Review changes before rollout
+
+To review edits before they take effect, upgrade every writer that uses the database.
+Set `policy=relock.WritePolicy(require_review=True)` when you create `relock.Memory`, or
+start `relock serve` or `relock mcp` with `--require-review`. Agents keep using the current
+rule while you check the diff.
+
+```sh
+relock --db agent.db reviews
+relock --db agent.db approve REVIEW_ID --reason "Verified against the API contract"
+relock --db agent.db impact --html outcomes.html
+```
+
+The [offline report](docs/production.md#measure-rewrite-outcomes) shows whether failure rates
+rose or fell for each active rewrite, including sample counts. Both review and reporting run on
+your ledger with no hosted service, subscription or model call required. Try the
+[runnable example](examples/04_review_and_impact.py) with synthetic tool outcomes.
+
 ## How it works
 
 Unlock on recall, rewrite on surprise, re-lock.
@@ -167,7 +185,7 @@ and [curl](examples/http/curl.sh) run the HTTP loop against a live server in CI.
 
 ## Status
 
-v0.3, beta. CI tests every change on Python 3.10–3.14, on SQLite and Postgres, with `mcp` 1.x and
+v0.4, beta. CI tests every change on Python 3.10–3.14, on SQLite and Postgres, with `mcp` 1.x and
 2.x, and from Rust, TypeScript and curl over HTTP. Breaking changes are listed in the
 [changelog](CHANGELOG.md). The [roadmap](docs/README.md#roadmap) covers what's next.
 

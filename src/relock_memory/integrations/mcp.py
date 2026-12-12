@@ -237,7 +237,7 @@ def build_server(
         correction_used = (bool(correction) and not signal.passed and trust_agent_reports and trust_verifier_output
                            and signal.error_class is not ErrorClass.TRANSIENT)
         if correction_used:
-            signal = signal.with_(correction=correction)
+            signal = signal.with_(correction=correction, data={**signal.data, "correction_by": "agent"})
         try:
             obs = ep.observe(expectation_id, signal=signal)
         except (RelockError, ValueError, KeyError) as e:

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.4.0 - 2026-12-12
+
+### Review proposed edits
+
+Automatic rewrites remain the default. To check each edit first, set
+`WritePolicy(require_review=True)` or pass `--require-review` to `relock serve` or `relock mcp`.
+Run `relock reviews` to see the diff, then `relock approve ID` or `relock reject ID`.
+The current rule stays active while you decide. Open reviews survive restarts and pruning.
+
+**Upgrade every writer before enabling review.** The database schema is unchanged. Older
+versions can still open the database and ignore a pending review. Use
+`relock pending REF --require-review` to see the evidence held for review.
+
+### Compare outcomes
+
+`relock impact` shows the failure rate and sample count for each active rewrite and its
+previous version. Use `--json` for scripts, `--html FILE` for an offline report or
+`--fail-on-regression` to fail a CI check if the rate rose. By default, the check needs
+at least five outcomes on each version. Set a different threshold with `--min-samples`.
+
+### Fixes
+
+- Each episode checks older evidence against its own policy. Untrusted agent text and
+  older MCP suggestions with unknown authorship are withheld from rewrite prompts and
+  exported evidence summaries. Invalid weights and non-boolean trust settings raise errors.
+- Observations, counters, evidence and their audit events commit together. Each change to
+  memory also commits with its audit event.
+- A late tool failure cannot trigger a rewrite of a newer version. Concurrent tool calls
+  use separate predictions. Failed inserts no longer leave predictions open in memory.
+- Archiving an item while a rewrite is in progress prevents the edit from taking effect.
+- The HTTP API refreshes counters on list requests and counts simultaneous requests
+  against the open episode limit.
+- Large SQLite queries run in batches. Embedding lookups keep their own snapshot while
+  another query refreshes the cache.
+- JSONL export protects the open SQLite database and keeps the previous dataset if the
+  export fails.
+
 ## 0.3.1 - 2026-11-28
 
 A review of the whole framework: gaps in how memory learns from real outcomes, edge cases in the

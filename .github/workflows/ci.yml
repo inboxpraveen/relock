@@ -35,7 +35,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[dev]"
-      - run: ruff check src tests examples
+      - run: ruff check src tests examples scripts/check_release.py
       - run: pytest
       - name: examples
         working-directory: ${{ runner.temp }}
@@ -43,6 +43,7 @@ jobs:
           python "$GITHUB_WORKSPACE/examples/01_quickstart.py"
           python "$GITHUB_WORKSPACE/examples/02_llm_rewriter.py"
           python "$GITHUB_WORKSPACE/examples/03_langgraph_callbacks.py"
+          python "$GITHUB_WORKSPACE/examples/04_review_and_impact.py"
       - name: structural benchmark reproduces the published tables
         if: matrix.python == '3.13'
         run: |
@@ -71,12 +72,11 @@ jobs:
           python-version: "3.13"
       - run: python -m pip install build
       - run: python -m build
-      - name: core install has no runtime dependencies
+      - name: verify installed core wheel, versions and OpenAPI
         run: |
-          python -m venv /tmp/core
-          /tmp/core/bin/pip install dist/*.whl
-          test "$(/tmp/core/bin/pip list --format=freeze | grep -vc '^pip==')" = "1"
-          cd /tmp && /tmp/core/bin/python -c "import relock_memory as r; print(r.__version__)"
+          python -m venv "$RUNNER_TEMP/core"
+          "$RUNNER_TEMP/core/bin/pip" install dist/*.whl
+          "$RUNNER_TEMP/core/bin/python" -I scripts/check_release.py
 
   clients:
     name: clients (curl, TypeScript, Rust) against relock serve

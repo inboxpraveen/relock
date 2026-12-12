@@ -48,7 +48,7 @@ class RelockCallbackHandler(BaseCallbackHandler):
         super().__init__()
         self.memory = memory
         self.ignore = set(ignore or ()) | {"recall_memory", "state_expectation", "report_outcome", "teach_memory"}
-        self._runs: dict[UUID, tuple[Any, list[Any]]] = {}
+        self._runs: dict[UUID, tuple[Any, list[Any], str]] = {}
         self._lock = threading.Lock()
 
     def on_tool_start(self, serialized: dict[str, Any] | None, input_str: str, *, run_id: UUID,
@@ -90,10 +90,13 @@ class RelockCallbackHandler(BaseCallbackHandler):
 
     def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         entry = self._finish(run_id)
-        if entry is None or is_control_flow(error):  # interrupt(), Command(goto=...), cancellation
+        if entry is None:
             return
         ep, exps = entry
-        ep._observe_quietly(exps, error=error)
+        if is_control_flow(error):  # interrupt(), Command(goto=...), cancellation
+            ep._release_bindings(exps)
+        else:
+            ep._observe_quietly(exps, error=error)
 
 
 def langchain_tools(toolkit: Toolkit) -> list[StructuredTool]:

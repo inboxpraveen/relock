@@ -69,6 +69,14 @@ class Signal:
     """
     data: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.authenticated, bool) or not isinstance(self.detail_trusted, bool):
+            raise ValueError("authenticated and detail_trusted must be booleans")
+        # Older constructors placed this keyword in data. Honour the opt-out
+        # when replaying their ledger entries as well as for new reports.
+        if self.data.get("detail_trusted") is False:
+            object.__setattr__(self, "detail_trusted", False)
+
     # ------------------------------------------------------------------ constructors
     @classmethod
     def ok(cls, source: Source = Source.TOOL, **data: Any) -> Signal:
@@ -117,6 +125,7 @@ class Signal:
         *,
         correction: str | None = None,
         name: str | None = None,
+        detail_trusted: bool = True,
         **data: Any,
     ) -> Signal:
         if name:
@@ -127,6 +136,7 @@ class Signal:
             error_class=None if passed else ErrorClass.SEMANTIC,
             message=message,
             correction=correction,
+            detail_trusted=detail_trusted,
             data=dict(data),
         )
 
@@ -223,9 +233,9 @@ class Signal:
             error_class=ErrorClass(d["error_class"]) if d.get("error_class") else None,
             message=d.get("message") or "",
             correction=d.get("correction"),
-            authenticated=bool(d.get("authenticated")),
+            authenticated=d.get("authenticated") is True,
             principal=d.get("principal"),
-            detail_trusted=d.get("detail_trusted", True),
+            detail_trusted=d.get("detail_trusted", True) is True,
             data=d.get("data") or {},
         )
 

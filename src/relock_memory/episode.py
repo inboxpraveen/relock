@@ -14,10 +14,9 @@ import logging
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from ._util import new_id, now, short_repr, truncate
+from ._util import new_id, short_repr, truncate
 from .checks import as_check, succeeds
 from .delta import DeltaError, apply, validate
 from .delta import diff as clause_diff
@@ -71,6 +70,7 @@ class Episode:
         self._labile: dict[str, Item] = {}
         self._expectations: dict[str, Expectation] = {}  # open ones only; resolved ones are dropped
         self._explicit: dict[tuple[str, str], list[str]] = {}  # (item id, tool) -> open explicit expectation ids
+        self._in_flight: set[str] = set()  # explicit predictions reserved by a running tool
         self._n_expectations = 0
         self._rewrites: Counter[str] = Counter()
         self._declined: dict[str, tuple[str, ...]] = {}
@@ -139,12 +139,13 @@ class Episode:
         """Retrieve the top-``k`` active items. Every returned item becomes labile."""
         self._ensure_open()
         hits = self.memory._ranked_hits(query, k, kinds=kinds, tags=tags)
+        stored_query = truncate(query, MAX_TEXT)
         with self._lock:
             self._ensure_open()
+            self.store.add_retrievals(self.id, stored_query,
+                                      [(h.item.id, h.item.version, h.rank, h.score) for h in hits])
             for h in hits:
                 self._labile[h.item.id] = h.item
-        stored_query = truncate(query, MAX_TEXT)
-        self.store.add_retrievals(self.id, stored_query, [(h.item.id, h.item.version, h.rank, h.score) for h in hits])
         self.memory._emit("recall", episode_id=self.id, data={
             "query": stored_query, "hits": [{"ref": h.item.ref, "version": h.item.version, "score": round(h.score, 4)}
                                      for h in hits]})
@@ -158,8 +159,8 @@ class Episode:
             raise NotFoundError(f"{item.ref} is archived")
         with self._lock:
             self._ensure_open()
+            self.store.add_retrievals(self.id, f"use:{item.ref}", [(item.id, item.version, 0, 1.0)])
             self._labile[item.id] = item
-        self.store.add_retrievals(self.id, f"use:{item.ref}", [(item.id, item.version, 0, 1.0)])
         self.memory._emit("recall", episode_id=self.id, item_id=item.id, version=item.version,
                           data={"query": f"use:{item.ref}", "hits": [{"ref": item.ref, "version": item.version}]})
         return item
@@ -233,15 +234,15 @@ class Episode:
                 auto=_auto,
                 author=author,
             )
+            self.store.add_expectation({
+                "id": exp.id, "episode_id": self.id, "item_id": item.id, "version": item.version,
+                "statement": exp.statement, "clause_ids": cited, "tool": tool,
+                "check_spec": getattr(exp.check, "spec", None), "auto": _auto,
+            })
             self._expectations[exp.id] = exp
             self._n_expectations += 1
             if tool and not _auto:
                 self._explicit.setdefault((item.id, tool), []).append(exp.id)
-        self.store.add_expectation({
-            "id": exp.id, "episode_id": self.id, "item_id": item.id, "version": item.version,
-            "statement": exp.statement, "clause_ids": cited, "tool": tool,
-            "check_spec": getattr(exp.check, "spec", None), "auto": _auto,
-        })
         self.memory._emit("expect", episode_id=self.id, item_id=item.id, version=item.version,
                           data={"expectation_id": exp.id, "statement": exp.statement, "clauses": list(cited),
                                 "tool": tool, "auto": _auto, "author": author})
@@ -268,13 +269,6 @@ class Episode:
             # above and here must win, or a rewrite could commit after the episode re-locked.
             self._ensure_open()
             exp = self._expectation(expectation)
-            self._expectations.pop(exp.id, None)
-            if exp.tool and not exp.auto:
-                open_ids = self._explicit.get((exp.item_id, exp.tool), [])
-                if exp.id in open_ids:
-                    open_ids.remove(exp.id)
-                if not open_ids:
-                    self._explicit.pop((exp.item_id, exp.tool), None)
 
             exc = error if isinstance(error, BaseException) else None
             # A failure the caller states explicitly is never overridden by the expectation's
@@ -308,11 +302,28 @@ class Episode:
             err_text = f"{type(exc).__name__}: {exc}" if exc is not None else (str(error) if error else None)
             outcome = {"result": short_repr(value, 400) if result is not _MISSING else None,
                        "error": truncate(err_text, MAX_TEXT) if err_text else None}
-            self.store.resolve_expectation(exp.id, matched=is_match, outcome=outcome, signal=signal.to_dict())
-
+            self._ensure_open()
             if is_match:
-                return self._on_confirm(exp, signal, reason)
+                return self._on_confirm(exp, signal, reason, outcome)
             return self._on_error(exp, signal, reason, outcome, exc)
+
+    def _record_outcome(self, exp: Expectation, signal: Signal, outcome: dict[str, Any],
+                        kind: str, data: dict[str, Any], *, error: dict[str, Any] | None = None,
+                        cancel: list[str] | None = None) -> list[str]:
+        """Only retire the prediction and notify hooks once its outcome has committed."""
+        event = self.store.make_event(kind, episode_id=self.id, item_id=exp.item_id, version=exp.version, data=data)
+        self.store.resolve_expectation(exp.id, matched=error is None, outcome=outcome, signal=signal.to_dict(),
+                                       event=event, error=error, cancel=cancel or ())
+        self._expectations.pop(exp.id, None)
+        if exp.tool and not exp.auto:
+            open_ids = self._explicit.get((exp.item_id, exp.tool), [])
+            if exp.id in open_ids:
+                open_ids.remove(exp.id)
+            if not open_ids:
+                self._explicit.pop((exp.item_id, exp.tool), None)
+        cancelled = list(event["data"].get("cancelled", ()))
+        self.memory._publish(event)
+        return cancelled
 
     def _expectation(self, expectation: Expectation | str) -> Expectation:
         exp_id = expectation.id if isinstance(expectation, Expectation) else expectation
@@ -327,16 +338,17 @@ class Episode:
             raise NotFoundError(f"expectation {exp_id!r} does not belong to episode {self.id}")
         return exp
 
-    def _on_confirm(self, exp: Expectation, signal: Signal, reason: str) -> Observation:
+    def _on_confirm(self, exp: Expectation, signal: Signal, reason: str, outcome: dict[str, Any]) -> Observation:
         if not self.policy.trusts_confirmation(signal):
             d = Decision(Verdict.IGNORED, f"confirmation from untrusted source '{signal.source.value}' "
                          "does not change confidence", exp.item_id, exp.version)
-            self.memory._emit("confirm_ignored", episode_id=self.id, item_id=exp.item_id, version=exp.version,
-                              data={"expectation_id": exp.id, "source": signal.source.value})
+            self._record_outcome(exp, signal, outcome, "confirm_ignored",
+                                 {"expectation_id": exp.id, "source": signal.source.value})
             return Observation(exp.id, True, reason, d)
-        pending = self.store.errors(exp.item_id, exp.version, status="pending")
+        pending = eligible_evidence(self.store.errors(exp.item_id, exp.version, status="pending"), self.policy,
+                                    for_confirmation=True)
         corrected = [e for e in pending if e["episode_id"] == self.id and e["diff"].get("tool") == exp.tool
-                     and _has_usable_correction(e)]
+                     and evidence_for_rewriter(e, self.policy).correction]
         if corrected:
             # This task already failed here with a stated fix: a success now most likely followed
             # that fix, not the stored procedure. Counting it would cancel the evidence and raise
@@ -344,18 +356,16 @@ class Episode:
             why = (f"success after a corrected failure in this episode ({corrected[-1]['id']}); "
                    "not counted as a confirmation")
             d = Decision(Verdict.IGNORED, why, exp.item_id, exp.version)
-            self.memory._emit("confirm_ignored", episode_id=self.id, item_id=exp.item_id, version=exp.version,
-                              data={"expectation_id": exp.id, "source": signal.source.value, "reason": why})
+            self._record_outcome(exp, signal, outcome, "confirm_ignored",
+                                 {"expectation_id": exp.id, "source": signal.source.value, "reason": why})
             return Observation(exp.id, True, reason, d)
-        self.store.bump_confidence(exp.item_id, exp.version, d_alpha=1.0, d_confirm=1)
-        cancelled = self._cancel_pending(exp, pending)
+        cancelled = self._record_outcome(exp, signal, outcome, "confirm", {"expectation_id": exp.id},
+                                         cancel=self._cancellation_candidates(exp, pending))
         d = Decision(Verdict.CONFIRMED, "prediction held" + (f"; cancelled {len(cancelled)} pending error(s)"
                      if cancelled else ""), exp.item_id, exp.version)
-        self.memory._emit("confirm", episode_id=self.id, item_id=exp.item_id, version=exp.version,
-                          data={"expectation_id": exp.id, "cancelled": cancelled})
         return Observation(exp.id, True, reason, d)
 
-    def _cancel_pending(self, exp: Expectation, pending: list[dict[str, Any]]) -> list[str]:
+    def _cancellation_candidates(self, exp: Expectation, pending: list[dict[str, Any]]) -> list[str]:
         """Flake damping: a confirmed prediction cancels earlier pending errors of the same tool."""
         budget = self.policy.confirmation_cancels
         if budget <= 0:
@@ -368,20 +378,23 @@ class Episode:
             budget -= e["weight"]
             if budget <= 1e-9:
                 break
-        # Only errors still pending change: one a concurrent rewrite consumed stays consumed.
-        return self.store.set_error_status(chosen, "cancelled", "later prediction confirmed (flake damping)",
-                                           only_from="pending")
+        return chosen
 
     def _on_error(self, exp: Expectation, signal: Signal, reason: str, outcome: dict[str, Any],
                   exc: BaseException | None) -> Observation:
         if signal.error_class is None:
             cls = classify_exception(exc) if exc is not None else ErrorClass.SEMANTIC
             signal = signal.with_(passed=False, error_class=cls)
+        if (signal.source is Source.VERIFIER and signal.correction and exp.author == "agent"
+                and "correction_by" not in signal.data):
+            # Distinguish a harness-supplied fix from old MCP rows without provenance.
+            signal = signal.with_(data={**signal.data, "correction_by": "verifier"})
         adm = self.policy.admit(signal)
         error_id = new_id("err")
         diff = {
             "expected": exp.statement,
             "expected_by": exp.author,
+            "require_review": self.policy.require_review,
             "check": getattr(exp.check, "spec", None),
             "observed": reason,
             "outcome": outcome,
@@ -389,25 +402,31 @@ class Episode:
             "tool": exp.tool,
             "signal": signal.to_dict(),
         }
-        self.store.add_error({
+        error = {
             "id": error_id, "expectation_id": exp.id, "episode_id": self.id, "item_id": exp.item_id,
             "version": exp.version, "source": signal.source.value,
             "error_class": (signal.error_class or ErrorClass.UNKNOWN).value, "weight": adm.weight,
             "authoritative": adm.authoritative, "diff": diff,
             "status": "pending" if adm.counts else "blocked", "reason": adm.reason,
-        })
+        }
         if not adm.counts:
             d = Decision(Verdict.BLOCKED, adm.reason, exp.item_id, exp.version)
-            self.memory._emit("blocked", episode_id=self.id, item_id=exp.item_id, version=exp.version,
-                              data={"error_id": error_id, "reason": adm.reason, "source": signal.source.value})
+            self._record_outcome(exp, signal, outcome, "blocked",
+                                 {"error_id": error_id, "reason": adm.reason, "source": signal.source.value}, error=error)
             return Observation(exp.id, False, reason, d, error_id)
 
-        self.store.bump_confidence(exp.item_id, exp.version, d_beta=1.0, d_fail=1)
-        self.memory._emit("prediction_error", episode_id=self.id, item_id=exp.item_id, version=exp.version,
-                          data={"error_id": error_id, "weight": adm.weight, "source": signal.source.value,
-                                "error_class": signal.error_class.value if signal.error_class else None,
-                                "observed": reason})
-        if self.policy.rewrite_on == "observe" or adm.authoritative:
+        self._record_outcome(exp, signal, outcome, "prediction_error",
+                             {"error_id": error_id, "weight": adm.weight, "source": signal.source.value,
+                              "error_class": error["error_class"], "observed": reason}, error=error)
+        self._ensure_open()  # an event hook may have closed this episode
+        recalled = self._labile[exp.item_id]
+        if recalled.version != exp.version:
+            # A later use()/recall() or an earlier tool already refreshed this episode.
+            why = f"prediction was for v{exp.version}, now recalled at v{recalled.version}; evidence is stale"
+            self.memory._emit("conflict", episode_id=self.id, item_id=exp.item_id, version=exp.version,
+                              data={"current_version": recalled.version, "reason": why})
+            d = Decision(Verdict.CONFLICT, why, exp.item_id, exp.version)
+        elif self.policy.rewrite_on == "observe" or adm.authoritative:
             d = self._reconsolidate(exp.item_id)
         else:
             ev, req = self._evidence_level(exp.item_id, exp.version)
@@ -416,7 +435,7 @@ class Episode:
 
     # ------------------------------------------------------------------ reconsolidation
     def _evidence_level(self, item_id: str, version: int) -> tuple[float, float]:
-        pending = self.store.errors(item_id, version, status="pending")
+        pending = eligible_evidence(self.store.errors(item_id, version, status="pending"), self.policy)
         current = self.memory.get(item_id, version)
         return sum(e["weight"] for e in pending), self.policy.required_evidence(current.confirmations)
 
@@ -425,17 +444,22 @@ class Episode:
         if recalled is None:
             return Decision(Verdict.BLOCKED, "item is not labile in this episode", item_id)
         current = self.memory.get(item_id)
-        if current.version != recalled.version:
-            why = (f"item moved to v{current.version} after it was recalled (v{recalled.version}); "
-                   "evidence is stale")
+        if current.archived or current.version != recalled.version:
+            why = ("item was archived after recall" if current.archived else
+                   f"item moved to v{current.version} after it was recalled (v{recalled.version}); evidence is stale")
             self.memory._emit("conflict", episode_id=self.id, item_id=item_id, version=recalled.version,
                               data={"current_version": current.version, "reason": why})
             return Decision(Verdict.CONFLICT, why, item_id, recalled.version)
-        pending = self.store.errors(item_id, current.version, status="pending")
+        rows = self.store.errors(item_id, current.version, status="pending")
+        pending = eligible_evidence(rows, self.policy)
         evidence = sum(e["weight"] for e in pending)
         authoritative = any(e["authoritative"] for e in pending)
         required = self.policy.required_evidence(current.confirmations)
         base = {"item_id": item_id, "version": current.version, "evidence": evidence, "required": required}
+        queued = next((e["resolved_ref"] for e in rows if e["resolved_ref"]), None)
+        if queued:
+            return Decision(Verdict.REVIEW, "existing proposal awaits review; later evidence is separate",
+                            review_id=queued, **base)
         if not pending:
             return Decision(Verdict.PENDING, "no pending evidence", **base)
         if not authoritative and evidence + 1e-9 < required:
@@ -460,7 +484,7 @@ class Episode:
             item=current,
             evidence=tuple(evidence_for_rewriter(e, self.policy) for e in pending[-REWRITER_EVIDENCE:]),
             editable=editable,
-            task=self.task,
+            task=trusted_task(self.task, self.meta, self.policy),
             max_ops=self.policy.max_ops,
             max_clause_chars=self.policy.max_clause_chars,
         )
@@ -495,42 +519,29 @@ class Episode:
             return Decision(Verdict.INVALID_EDIT, str(e), **base)
 
         new_clauses, seq = apply(current.clauses, proposal.ops, current.clause_seq)
-        a, b = self.policy.new_version_prior
-        new = replace(
-            current,
-            version=self.store.next_version_number(item_id),
-            clauses=new_clauses,
-            clause_seq=seq,
-            status="active",
-            alpha=a,
-            beta=b,
-            confirmations=0,
-            failures=0,
-            parent_version=current.version,
-            superseded_by=None,
-            change_kind="reconsolidate",
-            delta=[o.to_dict() for o in proposal.ops],
-            reason=proposal.rationale or None,
-            episode_id=self.id,
-            evidence=ids,
-            author=proposal.author,
-            created_at=now(),
-        )
+        self._ensure_open()  # custom rewriters may re-enter the episode and close it
+        data = {"delta": [o.to_dict() for o in proposal.ops], "changes": clause_diff(current.clauses, new_clauses),
+                "evidence": list(ids), "author": proposal.author, "rationale": proposal.rationale,
+                "prior": list(self.policy.new_version_prior)}
         try:
-            self.store.commit_version(new, expected_current=current.version,
-                                      stale_reason=f"superseded by v{new.version}")
+            if self.policy.require_review:
+                event = self.store.make_event("review_requested", episode_id=self.id, item_id=item_id,
+                                              version=current.version, data={
+                    **data, "ref": current.ref, "editable": sorted(editable) if editable else None,
+                    "max_ops": self.policy.max_ops, "max_clause_chars": self.policy.max_clause_chars,
+                    "weight": evidence, "required": required, "authoritative": authoritative})
+                self.store.request_review(event)
+                self.memory._publish(event)
+                return Decision(Verdict.REVIEW, "awaiting operator review", review_id=event["id"], **base)
+            new, event = self.memory._commit_rewrite(current, new_clauses, seq, self.id, data)
         except ConflictError as e:
             self.memory._emit("conflict", episode_id=self.id, item_id=item_id, version=current.version,
-                              data={"reason": f"a concurrent rewrite committed first: {e}"})
+                              data={"reason": str(e)})
             return Decision(Verdict.CONFLICT, str(e), **base)
         with self._lock:
             self._labile[item_id] = new
             self._rewrites[item_id] += 1
-        changes = clause_diff(current.clauses, new.clauses)
-        self.memory._emit("rewrite", episode_id=self.id, item_id=item_id, version=new.version, data={
-            "from_version": current.version, "to_version": new.version, "delta": new.delta,
-            "changes": changes, "evidence": list(ids), "author": proposal.author,
-            "rationale": proposal.rationale})
+        self.memory._publish(event)
         return Decision(Verdict.REWRITTEN, f"v{current.version} -> v{new.version} ({proposal.author})",
                         item_id, current.version, new.version, evidence, required, new.delta)
 
@@ -552,8 +563,8 @@ class Episode:
         """Apply a human correction to a recalled item.
 
         Pass ``authenticated=True`` once your application has verified the user; the
-        correction is then authoritative and rewrites immediately. Without it the
-        correction is logged as blocked.
+        default policy then treats the correction as authoritative. In review mode
+        it still needs approval. Without authentication the default policy blocks it.
         """
         exp = self.expect(target, "behaviour matches the user's instructions", clauses=clauses)
         return self.observe(exp, signal=Signal.user(correction, principal=principal, authenticated=authenticated))
@@ -579,7 +590,7 @@ class Episode:
         refs = [items] if isinstance(items, str) else (list(items) if items else None)
         with self._lock:  # bind and resolve atomically, so concurrent reports never collide
             self._ensure_open()
-            exps = self._bind_tool(tool, refs, warn_unrecalled=True)
+            exps = self._bind_tool(tool, refs, warn_unrecalled=True, reserve=False)
             args = () if result is None else (result,)
             if signal is not None:
                 return [self.observe(e, *args, signal=signal) for e in exps]
@@ -587,7 +598,8 @@ class Episode:
                 return [self.observe(e, *args, error=error) for e in exps]
             return [self.observe(e, result) for e in exps]
 
-    def _bind_tool(self, tool: str, refs: list[str] | None, *, warn_unrecalled: bool = False) -> list[Expectation]:
+    def _bind_tool(self, tool: str, refs: list[str] | None, *, warn_unrecalled: bool = False,
+                   reserve: bool = True) -> list[Expectation]:
         """Expectations a tool call should resolve: for each target item, its oldest open explicit
         expectation bound to ``tool``, else a new automatic ``succeeds()`` one.
 
@@ -612,12 +624,19 @@ class Episode:
                            if tool in i.tools or (i.id, tool) in self._explicit or (undeclared and not i.tools)]
             out: list[Expectation] = []
             for item in targets:
-                open_ids = self._explicit.get((item.id, tool))
-                if open_ids:
-                    out.append(self._expectations[open_ids[0]])
-                else:
+                open_ids = self._explicit.get((item.id, tool), ())
+                available = next((eid for eid in open_ids if eid not in self._in_flight), None)
+                if available:
+                    out.append(self._expectations[available])
+                elif refs or tool in item.tools or (self.policy.attribute_undeclared and not item.tools):
                     out.append(self.expect(item, f"{tool} succeeds", check=succeeds(), tool=tool, _auto=True))
+            if reserve:
+                self._in_flight.update(exp.id for exp in out if not exp.auto)
             return out
+
+    def _release_bindings(self, exps: list[Expectation]) -> None:
+        with self._lock:
+            self._in_flight.difference_update(exp.id for exp in exps)
 
     # A framework callback that records a tool's outcome itself (LangChain's handler) claims the
     # tool for the duration of the call, so a @mem.wrap inside the same tool doesn't record it again.
@@ -637,11 +656,14 @@ class Episode:
 
     def _observe_quietly(self, exps: list[Expectation], **kwargs: Any) -> list[Observation]:
         out = []
-        for exp in exps:
-            try:
-                out.append(self.observe(exp, **kwargs))
-            except Exception:  # instrumentation must never break the tool call
-                log.exception("relock failed to observe a tool outcome")
+        try:
+            for exp in exps:
+                try:
+                    out.append(self.observe(exp, **kwargs))
+                except Exception:  # instrumentation must never break the tool call
+                    log.exception("relock failed to observe a tool outcome")
+        finally:
+            self._release_bindings(exps)
         return out
 
     def close(self) -> dict[str, Any]:
@@ -661,6 +683,7 @@ class Episode:
                     # (A row left open is marked abandoned by a later `relock prune`.)
                     self.closed = True
                     self._expectations.clear()
+                    self._in_flight.clear()
                     self._explicit.clear()
                     self.summary = {
                         "episode_id": self.id,
@@ -694,10 +717,28 @@ def _run_check(exp: Expectation, value: Any, failure: BaseException | None) -> t
     return bool(ok), str(why)
 
 
-def _has_usable_correction(e: dict[str, Any]) -> bool:
-    """Whether an error carries a correction the rewriter would see."""
-    sig = e["diff"].get("signal") or {}
-    return bool(sig.get("correction")) and sig.get("detail_trusted", True) is not False
+def trusted_task(task: str, meta: dict[str, Any], policy: WritePolicy) -> str:
+    if meta.get("_relock_task_source") == "agent" and Source.AGENT not in policy.trusted_sources:
+        return ""
+    return task
+
+
+def eligible_evidence(rows: list[dict[str, Any]], policy: WritePolicy, *,
+                      for_confirmation: bool = False) -> list[dict[str, Any]]:
+    """Shared ledger, local policy. An older episode cannot lend this one trust or extra weight."""
+    out = []
+    for e in rows:
+        if not for_confirmation and not policy.require_review and (e["diff"].get("require_review") or e["resolved_ref"]):
+            continue
+        admission = policy.admit(Signal.from_dict(e["diff"]["signal"]))
+        if admission.counts and for_confirmation:
+            # Flake damping spends the original weight and can never cancel an
+            # authoritative correction, even under a less trusting policy.
+            out.append(e)
+        elif admission.counts:
+            out.append({**e, "weight": min(e["weight"], admission.weight),
+                        "authoritative": e["authoritative"] and admission.authoritative})
+    return out
 
 
 def _trusted_citations(e: dict[str, Any], policy: WritePolicy) -> tuple[str, ...]:
@@ -717,6 +758,13 @@ def evidence_for_rewriter(e: dict[str, Any], policy: WritePolicy) -> Evidence:
     d = e["diff"]
     sig = Signal.from_dict(d["signal"])
     cls = (sig.error_class or ErrorClass.UNKNOWN).value
+    visible = sig.detail_trusted and policy.admit(sig).counts
+    # Before provenance was recorded, MCP attached agent suggestions directly
+    # to named verifiers. Keep the verdict but withhold that ambiguous fix.
+    origin = sig.data.get("correction_by")
+    legacy_mcp = (origin is None and sig.source is Source.VERIFIER and "verifier" in sig.data
+                  and d.get("expected_by") == "agent")
+    agent_fix = (origin == "agent" or legacy_mcp) and Source.AGENT not in policy.trusted_sources
     expected = d.get("expected", "")
     if _agent_untrusted(d, policy):
         expected = AGENT_TEXT_WITHHELD
@@ -724,11 +772,11 @@ def evidence_for_rewriter(e: dict[str, Any], policy: WritePolicy) -> Evidence:
         error_id=e["id"],
         expectation=expected,
         clause_ids=_trusted_citations(e, policy),
-        tool=d.get("tool"),
-        observed=str(d.get("observed", "")) if sig.detail_trusted else f"{cls} failure {DETAIL_WITHHELD}",
+        tool=None if _agent_untrusted(d, policy) else d.get("tool"),
+        observed=str(d.get("observed", "")) if visible else f"{cls} failure {DETAIL_WITHHELD}",
         source=sig.source.value,
         error_class=cls,
-        message=sig.message if sig.detail_trusted else DETAIL_WITHHELD,
-        correction=sig.correction if sig.detail_trusted else None,
+        message=sig.message if visible else DETAIL_WITHHELD,
+        correction=sig.correction if visible and not agent_fix else None,
         authoritative=bool(e["authoritative"]),
     )

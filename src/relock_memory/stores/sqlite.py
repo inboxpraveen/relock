@@ -40,6 +40,12 @@ class SQLiteStore(SQLStore):
     def __repr__(self) -> str:
         return f"SQLiteStore({self.path!r})"
 
+    def database_path(self) -> str:
+        """Actual file backing the connection, including file: URIs. Empty for in-memory stores."""
+        with self._tx(write=False) as cur:
+            cur.execute("PRAGMA database_list")
+            return next(path for _, name, path in cur.fetchall() if name == "main")
+
     def _connect(self) -> Any:
         conn = sqlite3.connect(self.path or ":memory:", timeout=self.timeout, check_same_thread=False,
                                isolation_level=None, uri=self.uri)

@@ -63,14 +63,17 @@ stack you used.
 
 ## Releases (maintainers)
 
-1. Bump `version` in `pyproject.toml` and `__version__` in `src/relock_memory/__init__.py`, and
-   add a dated entry to `CHANGELOG.md`. Merge to `main` and wait for CI to pass.
+1. Bump `version` in `pyproject.toml` and `__version__` in `src/relock_memory/__init__.py`.
+   Regenerate `docs/openapi.json` with
+   `python -m relock_memory.integrations.http > docs/openapi.json` (UTF-8).
+   Add a dated entry to `CHANGELOG.md`. Merge to `main` and wait for CI to pass.
+   A manual run of the release workflow builds and checks the packages without publishing.
 2. Create a GitHub release with the tag `vX.Y.Z`, for example
    `gh release create vX.Y.Z --title vX.Y.Z --notes-file notes.md`.
-3. The `release` workflow then:
-   - builds the sdist and wheel and checks the version against the tag;
-   - attaches both files to the release;
-   - publishes them to PyPI.
+3. The `release` workflow builds the sdist and wheel. It checks the installed core in a clean
+   environment, runs the review example and compares the project, wheel, runtime, OpenAPI and tag
+   versions. After those checks pass, it attaches both packages to the release, pushes the
+   container image to GHCR and publishes the packages to PyPI when enabled.
 
 PyPI publishing uses [Trusted Publishing](https://docs.pypi.org/trusted-publishers/), so no API
 token is stored anywhere. PyPI trusts the `release.yml` workflow of `inboxpraveen/relock`
