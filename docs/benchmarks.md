@@ -1,10 +1,10 @@
 # Benchmarks: RelapseBench
 
-**The question:** you taught your agent a correction. How often does the old mistake come back once
-the session gets long, a web page says otherwise, or a test fails for no good reason?
+**The question:** you taught your agent a correction. How often does it still get it wrong, once there
+are outdated docs around, a web page says otherwise, or a test fails for no good reason?
 
 **The short answer:** in long sessions, agents with a memory that adds notes made the corrected call
-60% of the time. With relock it was 98%. The rest of this page explains how we measured that, what
+60% of the time. With relock it was 98%. In fresh sessions it was 45% and 94%. The rest of this page explains how we measured that, what
 the limits are, and how to try it on your own model.
 
 ![Correct tool calls per model in a long session: append-notes, append-gated and relock](results/models/by-model.svg)

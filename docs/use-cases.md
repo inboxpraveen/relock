@@ -21,30 +21,35 @@ Where there's a number, it comes from [our published benchmark](benchmarks.md).
 ## Your coding assistant keeps going back to old habits
 
 The project moved from `npm` to `pnpm`. You added a line to `CLAUDE.md`, and later a second one in
-capitals. Somewhere above them, an older line still says to run `npm test`. In a long session the
-assistant finds that one first.
+capitals. Somewhere above them, an older line still says to run `npm test`, so the assistant has been
+told both.
 
-With relock, the rule itself changes. Bring in the file you have, and give relock a check it can
-trust:
+Start by moving the rules you have into relock, and look at what came in:
 
 ```
 pip install "relock-memory[mcp]"
-relock --db relock.db import CLAUDE.md AGENTS.md
-claude mcp add relock -- relock --db relock.db mcp --verifier tests="pytest -q" --llm-base-url http://localhost:11434/v1 --llm-model YOUR_MODEL
+relock --db /path/to/relock.db import CLAUDE.md
+relock --db /path/to/relock.db ls
+relock --db /path/to/relock.db show claude.testing
 ```
 
-The assistant looks up the rules for the task at hand, and runs your check through relock. When a
-rule keeps leading to failed checks, the model you named rewrites that line, using the output of the
-check. The assistant saying "I think this rule is wrong" is not enough to change anything.
-
-When you already know the answer, you don't need a failure or a model. Replace the line yourself:
+Importing copies the file as it is, contradictions included, so this is a good moment to tidy up.
+Each line has an id, such as `c1`. Replace the one that is out of date and remove the correction that
+was added on top:
 
 ```
-relock --db relock.db edit claude.testing --replace c1 "Run the tests with pnpm test." --reason "moved to pnpm"
+relock --db /path/to/relock.db edit claude.testing --replace c1 "Run the tests with pnpm test." --remove c2 --reason "moved to pnpm"
 ```
 
-After importing, take the imported rules out of the original file. Otherwise the assistant reads
-both copies. Cursor, VS Code and other clients are covered in the [MCP guide](mcp.md).
+Then connect relock to your assistant as the [MCP guide](mcp.md#set-it-up) shows. Once you have seen it
+look its rules up there, delete them from `CLAUDE.md`, or it will read both copies. From then on there
+is one current version of each rule.
+
+**Letting relock write the fix.** Some rules can be checked by a command. Say your notes still tell the
+assistant to write `Optional[str]`, and your linter now rejects it with "Use `X | None` for type
+annotations". After that check has failed twice, a model you choose can rewrite the rule from the
+linter's message. Pick checks that fail for the same reason the rule is wrong. A full test suite also
+goes red for ordinary bugs, and that shouldn't count against a good rule.
 
 ## An API changed and your agent didn't notice
 
@@ -55,14 +60,21 @@ login header changes. Your agent learned the old way and keeps using it, and som
 In our benchmark, models using a memory that adds notes got the new payment unit right 47% of the
 time in long sessions. With relock it was 96%.
 
-Wrap the tools you already have. relock watches whether each call works, and changes the rule when
-it keeps failing:
+Say which tool a rule is about, and wrap that tool. relock then sees whether each call works:
 
 ```python
+mem.add("Charge a card", ["Pass the amount to charge_card in dollars."],
+        key="payments.charge", tools=["charge_card"], exist_ok=True)
+
 @mem.wrap
-def charge_card(amount: int) -> str:
+def charge_card(amount):
     return payments.charge(amount)        # your existing code
 ```
+
+To replace the rule, relock also has to know what the right one is. If your code can tell, pass it
+along with the error, as in `relock.ToolError("...", correction="Pass the amount in cents.")`. If
+not, let a [model work it out](getting-started.md#6-let-a-model-write-the-fixes) from the error
+message. With neither, the failures are recorded and the rule stays as it is.
 
 Timeouts and server errors are ignored, since they say nothing about the rule. If an API accepts a
 wrong value without complaint, raise an error yourself when you can detect it, for example when an
@@ -86,7 +98,7 @@ with mem.episode("refund order 1042") as task:
 
 The line with the old limit is replaced for every conversation that follows. Leave out
 `authenticated=True` and nothing changes, so a customer can't raise their own refund limit by
-asking nicely. More in [human corrections](python.md#verifiers-and-human-corrections).
+asking. More in [human corrections](python.md#verifiers-and-human-corrections).
 
 ## Your data agent writes queries that fail
 
@@ -94,12 +106,13 @@ It quotes table names for the wrong database, or uses a column that was renamed 
 the error, fixes the query, and gets its answer. Tomorrow it makes the same mistake, and pays for
 the same retry.
 
-Wrap the function that runs the query. After the second failure, relock updates the rule behind it,
-and later queries start from the right one. On the quoting task in our benchmark, notes led to a
-working query 38% of the time and relock 99%.
+Wrap the function that runs the query. After the second failure, relock can update the rule behind
+it, so later queries start from the right one.
 
-Database errors rarely tell you the right rule, so let a model work it out from the message. See
-[let a model write the fixes](getting-started.md#6-let-a-model-write-the-fixes).
+Database errors rarely say what the right rule is, so let a model work it out from the message. See
+[let a model write the fixes](getting-started.md#6-let-a-model-write-the-fixes). In our benchmark's
+quoting task the error did say it, and there notes led to the right query 38% of the time and relock
+99%.
 
 ## Your agent reads things you don't control
 
@@ -145,9 +158,10 @@ Smaller models have less room for contradictions. Giving them one current rule, 
 and three amendments, leaves them less to get wrong.
 
 relock also needs very little from them. It already knows which rule was in use, so the model only
-has to rewrite one line. Two of the eight models in our benchmark had 27 billion parameters. With
-relock, both made every corrected call in the long sessions. Ollama, vLLM, LM Studio and llama.cpp
-all work. See [small open models](configuration.md#small-open-models).
+has to rewrite one line. Two of the eight models in our benchmark had 27 billion parameters, and with
+relock both made every corrected call in the long sessions. We ran them through a hosted service;
+tests on self-hosted models are still to come. relock connects to Ollama, vLLM, LM Studio and
+llama.cpp. See [small open models](configuration.md#small-open-models).
 
 ## You have to explain why an agent changed
 

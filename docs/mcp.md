@@ -5,21 +5,26 @@ outdated rules. There is no code to write. The OpenAI Agents SDK, LangGraph and 
 connect to it too.
 
 It works like this. Your assistant looks up the rules for a task before it starts. When the work is
-done, it asks relock to run a check you chose, such as your test suite. If a rule keeps leading to
-failed checks, relock replaces the line that was wrong.
+done, it asks relock to run a check you chose, such as your linter. If a rule keeps leading to failed
+checks, relock replaces the line that was wrong.
 
-Two things to know before you set it up:
+A few things to know before you set it up:
 
 - **The assistant can't change a rule by saying it is wrong.** It may have read that somewhere. Only
   your checks count, and you decide what they are when you start the server.
 - **A failed check doesn't say what the right rule is**, so relock needs a model to write the fix. Any
   OpenAI-compatible model works, local or hosted. Without one, failures are recorded and the rule
   stays as it is until you change it with [`relock edit`](cli.md#change-memory-by-hand).
+- **Choose checks that fail because a rule is wrong.** Any red result counts against the rule the
+  assistant was using, even if the cause was an ordinary bug. A linter or one targeted test is better
+  than a whole test suite. Start with `--require-review`, so that you approve each change.
+- **The assistant has to use the tools.** The server tells it when to look up rules and run checks, but
+  an assistant can skip a step. If yours does, add a line to its own instructions asking for it.
 
 If you already keep rules in `CLAUDE.md`, `AGENTS.md` or the MCP memory server, load them first with
-[`relock import`](cli.md#import-an-existing-memory). To approve each change before it takes effect,
-add `--require-review` and see [review](production.md#review-changes-before-rollout). The assistant
-can't approve its own changes.
+[`relock import`](cli.md#import-an-existing-memory), and delete them from the original file once you
+have seen the assistant look them up. [Review](production.md#review-changes-before-rollout) explains how to approve changes. The
+assistant can't approve its own.
 
 ## Set it up
 
@@ -31,7 +36,7 @@ Most clients take a JSON server entry:
     "relock": {
       "command": "uvx",
       "args": ["--from", "relock-memory[mcp]", "relock", "--db", "/path/to/relock.db", "mcp",
-               "--verifier", "tests=pytest -q", "--verifier", "lint=ruff check .",
+               "--verifier", "lint=ruff check .", "--require-review",
                "--llm-base-url", "http://localhost:11434/v1", "--llm-model", "YOUR_MODEL"]
     }
   }
@@ -43,10 +48,11 @@ server. If you installed `relock-memory[mcp]` with pip instead, use `"command": 
 the first two arguments. In Claude Code the same server is one command:
 
 ```
-claude mcp add relock -- uvx --from "relock-memory[mcp]" relock --db relock.db mcp --verifier tests="pytest -q" --llm-base-url http://localhost:11434/v1 --llm-model YOUR_MODEL
+claude mcp add relock -- uvx --from "relock-memory[mcp]" relock --db /path/to/relock.db mcp --verifier lint="ruff check ." --require-review --llm-base-url http://localhost:11434/v1 --llm-model YOUR_MODEL
 ```
 
-The address above is Ollama's. For a hosted model, use its address and put the key in the
+Use the full path of the database, so that the server and your own `relock` commands open the same
+file. Replace `YOUR_MODEL` with a model your server has. The address above is Ollama's. For a hosted model, use its address and put the key in the
 `RELOCK_LLM_API_KEY` environment variable of the server.
 
 Verifier commands run in the server's working directory, which depends on the client. Pass
@@ -55,7 +61,7 @@ Verifier commands run in the server's working directory, which depends on the cl
 Seed the procedures the agent should follow with the [CLI](cli.md), against the same database:
 
 ```
-relock --db relock.db add "Run the tests" "Run the tests with pytest -q." --key tests.run --tool pytest
+relock --db /path/to/relock.db add "Run the tests" "Run the tests with pytest -q." --key tests.run --tool pytest
 ```
 
 ## Tools the agent gets
@@ -86,8 +92,8 @@ default:
 - a `correction` it suggests to `relock_verify` is ignored.
 
 The agent can only pick a verifier by name. The server runs the command and reads the exit code
-itself, so two red verifier runs are enough evidence for a rewrite. The agent's own words never
-reach the rewriter. The verifier's output does, because the [LLM rewriter](configuration.md#rewriters)
+itself. Two red runs are enough evidence to rewrite a new rule; one that has passed many times needs
+more. What the agent writes in its tool calls never reaches the rewriter. The verifier's output does, because the [LLM rewriter](configuration.md#rewriters)
 works out the fix from it. (The default rewriter needs no model, but it only applies a correction
 that came with the failure, and a verifier doesn't give one.) That output can include text the agent influenced,
 such as messages in tests it wrote, so review rewrites made this way (`relock history`). Where the

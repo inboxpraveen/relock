@@ -10,9 +10,8 @@ Think about how you would correct a colleague. "We charge in cents now, not doll
 both versions in mind and choose between them each morning. The new fact replaces the old one.
 
 Most agent memories don't work like that. A correction is saved as something *new*: a note, an entry
-in a vector database, another line in a rules file. The old instruction is still there. In a short
-chat the model usually copes. Deep into a long session, with a lot of other text in view, it meets
-both and may follow the old one.
+in a vector database, another line in a rules file. The old instruction is still there. The model
+meets both, and may follow either one.
 
 There is a second problem. If anything can add to memory, so can a wrong test result, a web page
 with hidden instructions, or the agent's own bad guess.
@@ -25,6 +24,10 @@ relock handles both with three rules:
   when something fails it knows where to look. Rules that weren't involved can't be touched.
 - **Only believe real results.** A failed tool call, a failed check or a person your app has verified
   can change a rule. The agent's own claims, a web page or a timeout can't.
+
+relock knows which rule was in use when something failed. It can't know for certain that the rule was
+the *reason*. That is why it waits for more than one failure, lets a later success cancel a one-off,
+and works best with checks that fail because a rule is wrong rather than for many other reasons.
 
 ## The lifecycle of a memory
 
@@ -43,7 +46,7 @@ again.
    rule has worked many times before. If the same tool then works again, a one-off failure is
    cancelled out.
 4. **The wrong line is replaced.** The edit is small and limited to the lines involved. The database
-   allows one active version of each rule, so "do X" and "never do X" can't both be there.
+   allows one active version of each rule, so an old version can't come back next to the new one.
 5. **The task ends and memory locks.** A late write is refused with `EpisodeClosedError`. Evidence
    that wasn't enough yet is kept for the next time the rule is used.
 
@@ -83,8 +86,8 @@ it *expects* to happen. Only what *really* happened decides whether memory chang
 Blocked signals aren't thrown away. Each one is stored with the reason, so you can see what tried to
 change memory. Some further safeguards sit on top, and each has a name you will meet in the settings:
 
-- An **evidence threshold** stops a single noisy failure from rewriting a good procedure. Two
-  weighted trusted errors by default.
+- An **evidence threshold** stops a single noisy failure from rewriting a good rule. By default it
+  takes two trusted errors; an error relock can't classify counts as half.
 - **Inertia** makes well-proven versions need more evidence: `+0.5 * ln(1 + confirmations)`.
 - **Flake damping** cancels a pending error when a later call of the same tool confirms the same
   version. A success in the same task right after a failure that carried a correction is not
@@ -107,7 +110,7 @@ to change them are in [Configuration](configuration.md#write-policy).
 
 | | lesson notes, vector memories | rules file, playbook | LLM-managed memory (a model picks add / update / delete) | relock |
 |---|---|---|---|---|
-| A correction replaces the old rule | no: both are retrievable | no: both are in the file | if the model chooses to | yes: the clause that fired is superseded |
+| A correction replaces the old rule | no: both are retrievable | no: both are in the file | if the model chooses to | yes: the line that was wrong is replaced |
 | What can change memory | any write | any write | a model, deciding from what it read | trusted signals only |
 | A prompt injection's "fix" | stored | stored | can be stored | logged, never applied |
 | A one-off flaky failure | stored | stored | can be stored | needs a second trusted error; the next success cancels it |
@@ -125,7 +128,7 @@ If you know the field, this is where relock sits next to some well-known approac
 
 Each idea in relock exists somewhere, but we have not seen them packaged together:
 
-- writes are allowed only while a memory is **recalled** (lability);
+- a memory can be changed only while it is **recalled**;
 - a write is triggered by an **explicit, trusted prediction error**, never by what the model read;
 - the edit is **scoped to the clause that fired**;
 - the new version **supersedes** the old one instead of being appended, and every version is kept.
@@ -137,8 +140,8 @@ remember. It looks after how the instructions you keep change over time.
 
 We tested 8 hosted models on 10 tools whose rules had changed. In long sessions, agents using relock
 made the corrected call 98% of the time, against 60% for a memory that adds each lesson as a note.
-Keeping bad lessons out but still adding notes reached 74%, so replacing the old rule matters as much
-as guarding it. See [Benchmarks](benchmarks.md).
+Keeping bad lessons out but still adding notes reached 74%, so you need both: guard what gets in, and
+replace the old rule. See [Benchmarks](benchmarks.md).
 
 ## Is relock for you?
 

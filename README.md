@@ -30,36 +30,37 @@
   "do NOT", and you aren't sure the agent reads them any more.
 - An API your agent calls changed. You fixed the prompt, and it still sends the old format now and
   then.
-- It behaves in a fresh chat, then drifts back to its old habits deep into a long one.
+- It apologises, gets it right for the rest of the chat, and starts the next one with the old habit.
 - It learned something wrong from a web page or a flaky test, and now it believes it.
 
-These look like a forgetful model. More often, the problem is the memory. When you correct an
-agent, most tools **add a note** and leave the old instruction where it was. Now the agent has been
+It looks like forgetfulness. Often, though, the old instruction is still there. When you correct an
+agent, the usual fix is to **add a note** and leave the old line where it was. Now the agent has been
 told two different things, and each time it picks one.
 
 ![An API starts charging in cents. A typical memory adds a note next to the old rule, and the agent still sends dollars. relock replaces the rule, and the next charge is right.](docs/assets/hero.svg)
 
-**relock fixes the old instruction instead of adding another one.** When a tool call or a test
-fails because of something the agent remembered, relock finds that line and replaces it. The agent
-then sees one rule, the right one. The old version is kept in the history, so you can always see
-what changed and undo it.
+**relock fixes the old instruction instead of adding another one.** It knows which rule the agent was
+using when a tool call or a check failed. Once there is enough evidence against that rule, relock
+replaces the line that was wrong. The agent then sees one rule, the right one. The old version is
+kept in the history, so you can always see what changed and undo it.
 
-## You may have this problem without knowing it
+## Some mistakes never show an error
 
-Some of these mistakes never raise an error. A charge goes out in the wrong unit. A report skips a
-page. A file is saved in the wrong encoding. The agent says it's done, and nobody finds out until a
-customer does. relock can't see a mistake that nothing checks, but once a check or a person catches
+That makes this problem easy to miss. A charge goes out in the wrong unit. A report skips a page. A
+file is saved in the wrong encoding. The agent says it's done, and nobody finds out until a customer
+does. relock can't see a mistake that nothing checks, but once a check or a person catches
 it, the fix goes into the rule itself.
 
-Here is a quick way to check. Search your rules files for corrections that were added on top:
+A quick way to look for it is to search your rules files for corrections that were added on top:
 
 ```
 grep -niE "actually|important|no longer|do not|instead of" CLAUDE.md AGENTS.md .cursorrules
 ```
 
-If a match repeats or contradicts another line, your agent is choosing between the two.
+Look for matches that contradict another line. Wherever you find a pair, your agent is choosing
+between them.
 
-## What people can use it for
+## What you can use it for
 
 | If you have... | relock helps when... |
 |---|---|
@@ -75,16 +76,19 @@ If a match repeats or contradicts another line, your agent is choosing between t
 ## Does it work?
 
 We taught 8 AI models a correction for each of 10 tools. Then we put them in long sessions, with
-outdated docs and a malicious web page in view, and counted how often they still made the corrected
-call.
+outdated docs and a malicious web page in view, and counted how often they made the corrected call.
 
 ![Correct tool calls per model in a long session: append-notes, append-gated and relock](docs/results/models/by-model.svg)
 
-With relock they got it right **98%** of the time. With a memory that saves each correction as a
-note, **60%**. With the correction added to the instructions, like a rules file, **52%**. relock
-came out ahead on all 8 models.
+With relock they got it right **98%** of the time. With a memory that saves every correction as a
+note, **60%**. With corrections added to the instructions, like a rules file, **52%**. relock came out
+ahead on all 8 models, and in fresh sessions the gap was wider.
 
-The average hides the painful ones:
+Two things make the difference. The old rule is gone, and wrong lessons, such as the advice from a
+flaky test, are kept out. The hollow circles in the chart show a memory that keeps wrong lessons out
+but still adds notes: **74%** overall. You need both.
+
+Some changes were much harder than others:
 
 | The change | Correct with notes | Correct with relock |
 |---|---|---|
@@ -93,27 +97,29 @@ The average hides the painful ones:
 | A database quotes table names differently | 38% | 99% |
 | Page numbers start at 0, and a flaky test suggested a wrong "fix" | 0% | 92% |
 
-Notes were fine on some tasks: on two of the ten they matched relock. The trouble is not knowing
-which ones. The test was designed before it was run, and all 11,520 calls are published, along with
-the caveats: [benchmarks](docs/benchmarks.md), [full results](docs/results/models/).
+On two of the ten tasks, notes did just as well as relock. In this test each error said what the right
+rule was. When yours don't, a model has to work it out, and we haven't measured that yet. The test
+plan and all 11,520 calls are published: [benchmarks](docs/benchmarks.md),
+[full results and caveats](docs/results/models/).
 
 ## Start with what you already have
 
 relock works next to your agent and doesn't replace it. It is free, open source and runs on your
 machine, with no account to create.
 
-**Claude Code, Cursor, VS Code or another MCP client.** Bring in the rules you already wrote, then
-add the server with a check that relock can trust, such as your tests:
+**Claude Code, Cursor, VS Code or another tool that supports MCP.** Bring in the rules you already
+wrote, then connect relock to your assistant:
 
 ```
 pip install "relock-memory[mcp]"
-relock --db relock.db import CLAUDE.md
-claude mcp add relock -- relock --db relock.db mcp --verifier tests="pytest -q" --llm-base-url http://localhost:11434/v1 --llm-model YOUR_MODEL
+relock --db /path/to/relock.db import CLAUDE.md
+claude mcp add relock -- relock --db /path/to/relock.db mcp --verifier lint="ruff check ."
 ```
 
-A failed test shows that a rule is wrong, but not what the right one is. The model named at the end
-writes the fix, and it can be local or hosted. Without one, relock keeps track of the failures and
-you change the rule yourself with `relock edit`. [Set up other MCP clients](docs/mcp.md#set-it-up).
+Once you have seen the assistant look its rules up in relock, delete them from `CLAUDE.md`, so there is
+only one copy. From then on, when something changes, you replace the rule with `relock edit` and every later session gets the new one.
+relock can also write fixes itself from the output of your linter or tests. That takes a model and a
+little care in choosing the check, which the [MCP guide](docs/mcp.md) explains.
 
 **A Python agent**, with any framework or your own loop. `pip install relock-memory`, then wrap
 your tools as shown [below](#see-it-happen). [LangChain and LangGraph](docs/python.md#langchain-and-langgraph)
@@ -168,7 +174,8 @@ for attempt in range(1, 4):
 ```
 
 It failed twice, so relock replaced the line about dollars. One failure could be a fluke, so by
-default it waits for a second. You can see exactly what changed, and undo it with
+default it waits for a second. ("Reconsolidate by hint" below means it used the correction from the
+error.) You can see exactly what changed, and undo it with
 `relock rollback`:
 
 ```
@@ -191,7 +198,7 @@ small local one.
 ![The lifecycle of a memory: locked, recalled and editable, through a trust gate, evidence, rewritten in place, re-locked](docs/assets/lifecycle.svg)
 
 1. **Memory is locked.** The agent can read its rules, but it can't rewrite them.
-2. **Using a rule unlocks it**, for that one task.
+2. **Looking up a rule lets it be changed**, for that one task.
 3. **Only real results count.** A failed call, a failed test or a verified person can change a rule.
    A timeout, a web page or the agent's own opinion can't.
 4. **The line that was wrong is replaced**, the old version goes into the history, and memory locks
@@ -219,7 +226,7 @@ Set `policy=relock.WritePolicy(require_review=True)` in Python, or start the ser
 
 **Why does my AI agent keep repeating a mistake I already corrected?**
 Often because the old instruction is still in its memory or rules file, next to your correction.
-The model sees both, and in a long session it can easily follow the old one.
+The model sees both and can follow either one.
 
 **Isn't a good `CLAUDE.md` or `AGENTS.md` enough?**
 If you keep it short and rewrite the old line every time something changes, it may well be. relock
@@ -236,8 +243,9 @@ By default, nothing the agent reads or says is accepted as a reason to change a 
 logged, so you can see what tried. The [threat model](docs/design.md#threat-model) covers the limits.
 
 **Will it slow my agent down?**
-With 20,000 stored rules, finding the right ones took about 14 ms on a laptop.
-[Measurements](docs/production.md#scale).
+Looking up rules is quick: about 14 ms with 20,000 made-up rules on one laptop
+([measurements](docs/production.md#scale)). If a model writes your fixes, the task waits for it when a
+rule is being rewritten, which is rare.
 
 **When is it the wrong tool?**
 If you want to remember chats, search documents, or your agent has no tools or tests that can show
