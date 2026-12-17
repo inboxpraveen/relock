@@ -162,7 +162,8 @@ exactly what a prompt injection claims. Authenticated corrections skip the evide
 
 Every call returns an `Observation` whose `decision` says what happened: `confirmed`, `pending`
 (with the evidence so far and the amount required), `rewritten` (with the new version and its
-delta), `blocked` (untrusted or transient), `declined` (the rewriter proposed no change),
+delta), `blocked` (untrusted or transient), `declined` (the rewriter proposed no change, or did
+recently and [is not asked again yet](design.md#rewriters)),
 `invalid_edit` (the proposed edit broke a rule), `conflict` (another episode rewrote the item
 first) or `ignored`. A success is `ignored` when an untrusted source reports it, or when it comes
 right after a failure of the same tool in the same episode that carried a correction: the agent
@@ -171,6 +172,30 @@ most likely followed the correction, so the success says nothing for the stored 
 
 An authenticated correction that the rewriter declines, or turns into an invalid edit, is closed
 rather than left pending, so it can't carry later failures past the evidence threshold.
+
+## Many items at once
+
+`add_many` takes a list of `add` arguments. It checks every entry before writing anything, then
+stores them in batches. `exist_ok=True` skips keys that exist, so a repeated or interrupted import
+picks up where it stopped:
+
+```python
+mem.add_many([{"title": "Run tests", "clauses": ["Run pytest -q."], "key": "tests.run", "tools": ["pytest"]},
+              {"title": "Deploy", "clauses": ["Tag first.", "Then push."], "key": "deploy"}], exist_ok=True)
+```
+
+`edit_many` makes one change that several items share, such as a renamed endpoint. Either every
+edit is applied or none is: an invalid edit raises `DeltaError`, and an item that another process
+changed meanwhile raises `ConflictError`.
+
+```python
+mem.edit_many({"tests.run": [{"op": "replace", "id": "c1", "text": "Run uv run pytest -q."}],
+               "deploy": [{"op": "add", "text": "Run uv run pytest -q first."}]}, reason="moved to uv")
+```
+
+To bring in rules files or another tool's memory, use
+[`relock import`](cli.md#import-an-existing-memory), or `relock_memory.importers.read_items(path)`
+with `add_many`.
 
 ## Several agents, threads and asyncio
 

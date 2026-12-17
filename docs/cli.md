@@ -83,6 +83,30 @@ relock archive orders.fetch [--undo]          # hide from retrieval, or bring ba
   your user name).
 - `rollback` restores an earlier version's clauses as a *new* version.
 
+## Import an existing memory
+
+```
+relock import CLAUDE.md AGENTS.md --tool get_orders --tool pytest --dry-run
+relock import memory.jsonl [--prefix NAME] [--tag TAG] [--kind KIND] [--json]
+```
+
+- **Markdown** (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.mdc`): each section becomes an item,
+  and each bullet, paragraph or line of code a clause. Front matter and comments are skipped.
+- **`.json`, `.jsonl` and `.ndjson`**: `relock ls --json`, mem0 exports, the MCP memory server's
+  `memory.jsonl`, or any list of records with a `title` and `clauses`, or a `text`. Relations
+  between entities and archived items are skipped.
+- **`--tool`** names one of your tools (repeatable). Items that mention it are linked to it, so its
+  real outcomes can confirm or correct them. Without a link, only explicit predictions and human
+  corrections reach an item.
+- Keys come from the file name and the section, such as `agents.testing`. Importing a file again
+  adds new sections and leaves existing items as they are, including ones corrected since. It
+  doesn't copy later edits of the file: change those items with `relock edit`.
+- Two files that give the same key, such as the `AGENTS.md` of two packages, are refused. Import
+  them one at a time, each with its own `--prefix`.
+
+The files themselves are not changed. If your agent also reads them directly, it sees both the old
+rule and relock's correction, so remove what you imported.
+
 ## Maintenance
 
 ```

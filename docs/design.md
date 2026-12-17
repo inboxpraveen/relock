@@ -160,8 +160,18 @@ their text. Implementations:
   On failure it falls back to `HintRewriter` (pass `fallback=None` for none).
 - `CallableRewriter(fn)`: any function returning ops.
 
-A rewriter sees at most the 20 most recent eligible errors. A rewrite consumes the full set
-used for the decision. Tool names from agent predictions and tasks supplied to
+A rewriter sees at most 20 eligible errors: the authoritative ones first, then the most recent. The
+decision reads pending errors newest first, in pages of 50, until they reach the threshold, and
+always includes every authoritative one. A rewrite consumes the errors it read and marks the rest
+`stale`.
+
+After a rewriter declines, proposes an invalid edit or fails, it is not asked about the same item
+version again until one of these happens: a correction it has not seen arrives, the evidence
+doubles, an hour passes (a minute if the model could not be reached), or the rewriter is replaced.
+Authoritative corrections never wait. The last answer is read from the ledger, so the wait holds
+across episodes and processes. Each held-back attempt emits `rewrite_deferred`.
+
+Tool names from agent predictions and tasks supplied to
 `Toolkit.begin_episode` (including MCP) are withheld unless the policy trusts the agent.
 Application-supplied episode tasks are trusted.
 
@@ -179,7 +189,7 @@ All tables are prefixed `relock_`. SQLite stores JSON and timestamps as `TEXT`. 
 | `expectations` | `id`, `episode_id`, `item_id`, `version`, `statement`, `clause_ids`, `tool`, `check_spec`, `status` (open/confirmed/violated/void), `outcome`, `signal` |
 | `errors` | `id`, `expectation_id`, `item_id`, `version`, `source`, `error_class`, `weight`, `authoritative`, `diff`, `status` (pending/blocked/cancelled/consumed/stale), `reason` |
 | `events` | append-only audit log: `type`, `episode_id`, `item_id`, `version`, `data` |
-| `meta` | `schema_version` (2), `revision` (bumped on every content change; with `items.rev`, lets each process refresh only the items that changed) |
+| `meta` | `schema_version` (2), `revision` (bumped on every content change; with `items.rev`, lets each process refresh only the items that changed), `indexes` (which set of indexes has been built) |
 
 A database from relock 0.2 (schema v1) is upgraded in place by the first 0.3 process that opens
 it. The upgrade adds `items.rev` and some indexes; 0.2 processes keep working against it, and their
@@ -236,7 +246,8 @@ Not mitigated:
 ## Limits and non-goals
 
 - Retrieval loads all active items into memory per revision. That is fine for thousands of
-  items; beyond that, plug in a `Retriever` backed by a vector index.
+  items, up to about [100,000](production.md#scale); beyond that, plug in a `Retriever` backed by a
+  vector index.
 - Store access is synchronous, which is fast for local SQLite. For async frameworks this is a
   short blocking call.
 - relock does not decide *what* to remember. It manages how remembered procedures change. Pair it

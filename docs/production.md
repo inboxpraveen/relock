@@ -167,21 +167,34 @@ requests to the same one.
 
 The first process of a new version upgrades the database schema in place. On a large Postgres
 ledger, run `relock init` once at a quiet time before the rollout, since an upgrade can build
-indexes over the events table. A binary refuses a newer schema than it supports. Review uses
+indexes over the events and errors tables. A version can add indexes without changing the schema
+version; older versions then keep working on the same database. A binary refuses a newer schema than it supports. Review uses
 the existing schema, so that check cannot detect an older writer that ignores review holds.
 Upgrade every writer before enabling review. Drain or reject open reviews and inspect held
 evidence before downgrading. See the [changelog](../CHANGELOG.md).
 
 ## Scale
 
-Measured on one laptop with SQLite:
+Medians measured on one Windows laptop with SQLite, on generated items of four 13-word clauses
+drawn from about 230 words. Real text is more varied, so your times will differ; compare the first
+two columns rather than relying on the absolute numbers. A range is the spread between two runs.
 
-- **20,000 items:** recall takes 16 ms, a wrapped tool call 2.3 ms, and recall right after a
-  confirmation 2.7 ms.
-- **100,000 items:** recall takes about 130 ms, and recall right after another process adds or
-  rewrites an item about 0.2 s.
+| | 20,000 items, 0.4.0 | 20,000 items | 100,000 items |
+|---|---|---|---|
+| recall | 70 ms | 14 ms | 73 ms |
+| search with a tag filter | 21 ms | 1.3 ms | 4.5 ms |
+| search with a 2,000-word query | 7.1 s | 0.21 s | not measured |
+| edit, then the next search | 1.5 s | 7 ms | 11 to 28 ms |
+| wrapped tool call | 1.1 ms | 1.2 ms | 0.4 to 1.5 ms |
+| first recall in a new process | 3.7 s | 4.0 s | 21 to 25 s |
+| heap | 130 MB | 74 MB | 366 MB |
 
-Only changed items are re-read, and long episodes stay flat per call. Loading memory costs about
-3 KB of heap per short item, and the first recall in a new process reads every item: about 1 s at
-20,000 items and 7 s at 100,000. Past that, plug in a [retriever](configuration.md#retrieval)
-backed by a vector index.
+- **Start-up:** the first recall reads every item and builds the index. `relock serve` does this in
+  the background when it starts. In your own process, call `mem.warm()` before taking traffic.
+- **Threads:** ranking is pure Python, so recalls in one process share one core. At 100,000 items
+  that is about 15 recalls a second; run more processes for more.
+- **Bulk writes:** `add_many` stored about 4,000 items a second, against 1,000 with one `add` each.
+- **Pre-fork servers:** a store opened before the fork reconnects in each child. Don't fork while
+  another thread is using the `Memory`.
+- **Larger memories:** past about 100,000 items, plug in a [retriever](configuration.md#retrieval)
+  backed by a vector index.

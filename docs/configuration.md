@@ -70,7 +70,7 @@ proposes against the policy before anything is written.
 
 | rewriter | how it writes the fix |
 |---|---|
-| `HintRewriter()` (default) | Deterministic, no model. Applies the `correction` carried by trusted errors: authenticated users first, then the most frequent, then the most recent. It replaces the cited clause, or the most similar clause when none was cited, and adds a clause when nothing is similar. Without a correction it declines, and the evidence waits. |
+| `HintRewriter()` (default) | Deterministic, no model. Applies the `correction` carried by trusted errors: authenticated users first, then the most frequent, then the most recent. It replaces the cited clause, or the most similar clause when none was cited, and adds a clause when nothing is similar. Without a correction it declines, and the evidence waits (see [when it is asked again](design.md#rewriters)). |
 | `LLMRewriter(llm)` | A model reads the item, the evidence and the clause ids, and returns a JSON edit. Invalid output is fed back for up to `max_attempts=3` tries, then it falls back to `HintRewriter` (`fallback=None` for none). |
 | `CallableRewriter(fn)` | Your own function from a `RewriteRequest` to ops. |
 
@@ -105,7 +105,8 @@ Retrieval is BM25 by default, with no dependencies. Only active, unarchived vers
 candidates. `ep.recall(query, kinds=[...], tags=[...])` filters by item kind and tags.
 
 - **Hybrid search:** pass `embed=`, any `list[str] -> list[vector]` function, and relock fuses
-  BM25 and vector rankings with reciprocal-rank fusion.
+  BM25 and vector rankings with reciprocal-rank fusion. Items are embedded up to 256 per call. If
+  the function raises, relock logs a warning and that recall uses BM25 alone.
 - **Your own index:** pass `retriever=` with any object that has
   `rank(query, items, k) -> list[(item, score)]`. `BM25Retriever`, `EmbeddingRetriever` and
   `HybridRetriever` are exported to build on.

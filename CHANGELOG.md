@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+### Bring in an existing memory
+
+`relock import FILES` reads the rules and memories other tools already keep: `CLAUDE.md`,
+`AGENTS.md`, Cursor rules and other Markdown, and JSON exports from mem0, the MCP memory server or
+`relock ls --json`. Importing a file again adds only what is new and never overwrites a
+correction. See [the CLI page](docs/cli.md#import-an-existing-memory).
+
+### Many items at once
+
+- `Memory.add_many` stores items hundreds per transaction and can resume an interrupted import.
+- `Memory.edit_many` edits several items together: all of them change, or none does.
+- `Memory.warm` loads memory before the first recall. `relock serve` does this when it starts.
+
+### Faster on large memories
+
+- Recall, tag filters, long queries and recall after an edit take a fraction of the time they did,
+  and memory use is about 40% lower. See [the measurements](docs/production.md#scale). Ranking is
+  unchanged for queries of up to 64 different words; longer ones rank on their 64 most
+  informative words.
+- A procedure that keeps failing no longer costs more with every failure.
+- Edits and corrections take linear time in the number of clauses.
+- Reads on a SQLite file no longer wait while the same process is writing.
+- Pruning reads the ledger once instead of once per batch.
+- Items are embedded 256 at a time, and finished batches are kept when one fails.
+
+### Behaviour changes
+
+- **A rewriter that declined is not asked again at once.** It is asked again after a new
+  correction, when the evidence has doubled, after an hour, or when you change the rewriter. The
+  wait is a minute when the model could not be reached. Authenticated corrections never wait. Each
+  held-back attempt is logged as a `rewrite_deferred` event.
+- **A rewrite consumes the newest evidence it needs**, plus every authenticated correction. Older
+  errors on that version become `stale`; before, all of them were listed as evidence.
+- The first process to open a database builds a few indexes, which can take a while on a large
+  ledger. The schema version is unchanged and 0.4.0 can still open the database.
+
+### Fixes
+
+- An authenticated correction is always shown to the rewriter. It could be hidden behind 20 newer
+  errors.
+- Opening and closing an episode, recalls and predictions commit together with their audit events.
+- Hybrid search keeps working on BM25 when the embedding endpoint is down. It can also return more
+  than 50 items.
+- `relock serve` queues bursts of connections that it used to refuse.
+- A store opened before `fork()`, as under Gunicorn with `--preload`, reconnects in the child.
+
 ## 0.4.0 - 2026-12-12
 
 ### Review proposed edits

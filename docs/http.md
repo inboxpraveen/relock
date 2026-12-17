@@ -109,7 +109,7 @@ An operator can [review it](production.md#review-changes-before-rollout) against
   `RELOCK_DB=postgresql://...`; the image includes the driver. `RELOCK_PG_POOL_SIZE` sets the
   connection pool size (default 5).
 - **Concurrency:** requests run on threads, serving up to 256 connections at once; more wait to
-  be accepted. A connection idle or stalled for 30 seconds is closed. Writes use compare-and-swap,
+  be accepted. Memory is loaded in the background at start. A connection idle or stalled for 30 seconds is closed. Writes use compare-and-swap,
   so concurrent rewrites of the same item never lose an update; the later one becomes a
   `conflict`.
 - **Bodies:** `Content-Length` and chunked bodies are both accepted. A request carrying both

@@ -48,6 +48,9 @@ mem.add(
 `exist_ok=True`, seeding code can run on every start without overwriting what the agent has
 learned since.
 
+Already keep rules in `CLAUDE.md`, `AGENTS.md` or another memory tool? Bring them in with
+[`relock import`](cli.md#import-an-existing-memory).
+
 ## 2. Wrap the tool
 
 Wrap the real tool with `@mem.wrap`. Its outcome, not the model's opinion of it, is the signal

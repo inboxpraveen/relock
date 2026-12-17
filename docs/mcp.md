@@ -11,6 +11,9 @@ Here the agent itself calls the memory tools. That changes the trust picture: **
 writes is trusted by default**. Trusted outcomes come from **verifiers**, commands that whoever
 starts the server fixes in advance.
 
+If you already keep rules in `CLAUDE.md`, `AGENTS.md` or the MCP memory server, load them first with
+[`relock import`](cli.md#import-an-existing-memory).
+
 ## Set it up
 
 Most clients take a JSON server entry:
