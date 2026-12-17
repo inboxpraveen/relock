@@ -390,7 +390,7 @@ def test_close_relocks_even_when_the_store_fails(mem, orders, monkeypatch):
     ep = mem.episode("t")
     ep.recall("fetch orders by date")
 
-    def broken(episode_id):
+    def broken(*args, **kwargs):
         raise rl.StoreError("database is gone")
 
     monkeypatch.setattr(mem.store, "close_episode", broken)

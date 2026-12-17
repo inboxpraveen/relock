@@ -15,7 +15,9 @@ Tables (all prefixed ``relock_``):
 from __future__ import annotations
 
 import logging
+import os
 import threading
+import weakref
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from sys import intern
@@ -179,6 +181,19 @@ def _chunks(seq: Sequence[str], n: int) -> Iterator[list[str]]:
         yield list(seq[i:i + n])
 
 
+_STORES: weakref.WeakSet[SQLStore] = weakref.WeakSet()
+_INHERITED: list[Any] = []  # the parent's connections, kept so that the child never closes them
+
+
+def _stores_after_fork() -> None:
+    for store in list(_STORES):
+        store._after_fork()
+
+
+if hasattr(os, "register_at_fork"):  # pre-fork servers (gunicorn --preload), multiprocessing "fork"
+    os.register_at_fork(after_in_child=_stores_after_fork)
+
+
 class SQLStore:
     """Dialect-neutral implementation. Subclasses provide a connection and type names.
 
@@ -200,6 +215,7 @@ class SQLStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._conn: Any = None
+        _STORES.add(self)
 
     # ------------------------------------------------------------------ plumbing
     def _connect(self) -> Any:  # pragma: no cover - abstract
@@ -222,6 +238,19 @@ class SQLStore:
         except BaseException:
             self._lock.release()
             raise
+
+    def _acquire_read(self) -> Any:
+        """A connection for a read-only transaction (dialect hook); the shared one by default."""
+        return self._acquire()
+
+    def _after_fork(self) -> None:
+        """Make the store usable in a forked child. Connections can't be shared with the parent:
+        both would speak on one socket, or break SQLite's file locks. They are set aside without
+        closing them, which would end the parent's session too, and the child opens its own."""
+        self._lock = threading.RLock()
+        if self._conn is not None:
+            _INHERITED.append(self._conn)
+            self._conn = None
 
     def _release(self, conn: Any, *, broken: bool) -> None:
         try:
@@ -266,7 +295,7 @@ class SQLStore:
     @contextmanager
     def _tx(self, write: bool = True) -> Iterator[Any]:
         """One transaction on one connection. Store methods never nest transactions."""
-        conn = self._acquire()
+        conn = self._acquire() if write else self._acquire_read()
         broken = False
         cur = None
         try:
@@ -454,17 +483,20 @@ class SQLStore:
     def resolve(self, ref: str) -> str:
         """Map an id or key to an item id."""
         with self._tx(write=False) as cur:
-            # An id wins over a key that happens to equal it.
-            self._exec(cur, "SELECT id FROM relock_items WHERE id = ? OR key = ? "
-                            "ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1", (ref, ref, ref))
-            row = cur.fetchone()
+            return self._resolve(cur, ref)
+
+    def _resolve(self, cur: Any, ref: str) -> str:
+        # An id wins over a key that happens to equal it.
+        self._exec(cur, "SELECT id FROM relock_items WHERE id = ? OR key = ? "
+                        "ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1", (ref, ref, ref))
+        row = cur.fetchone()
         if row is None:
             raise NotFoundError(f"no memory item {ref!r}")
         return row[0]
 
     def get(self, ref: str, version: int | None = None) -> Item:
-        item_id = self.resolve(ref)
         with self._tx(write=False) as cur:
+            item_id = self._resolve(cur, ref)
             if version is None:
                 self._exec(cur, self._select_versions("v.item_id = ? AND v.version = i.current_version"), (item_id,))
             else:
@@ -512,8 +544,8 @@ class SQLStore:
             return items
 
     def history(self, ref: str) -> list[Item]:
-        item_id = self.resolve(ref)
         with self._tx(write=False) as cur:
+            item_id = self._resolve(cur, ref)
             self._exec(cur, self._select_versions("v.item_id = ?") + " ORDER BY v.version", (item_id,))
             return [self._item_from(r) for r in self._rows(cur)]
 
@@ -594,17 +626,24 @@ class SQLStore:
                 self._insert_event(cur, event)
 
     # ------------------------------------------------------------------ episodes
-    def create_episode(self, episode_id: str, task: str, meta: dict[str, Any]) -> None:
+    # Each of these writes its audit event in the same transaction: the trail can't miss a step,
+    # and a step costs one commit (one round trip to wait for) instead of two.
+    def create_episode(self, episode_id: str, task: str, meta: dict[str, Any], *,
+                       event: dict[str, Any] | None = None) -> None:
         with self._tx() as cur:
             self._exec(cur, "INSERT INTO relock_episodes (id, task, status, meta, started_at) VALUES (?, ?, 'open', ?, ?)",
                        (episode_id, task, dumps(meta), now()))
+            if event is not None:
+                self._insert_event(cur, event)
 
-    def close_episode(self, episode_id: str) -> None:
+    def close_episode(self, episode_id: str, *, event: dict[str, Any] | None = None) -> None:
         with self._tx() as cur:
             self._exec(cur, "UPDATE relock_episodes SET status = 'closed', ended_at = ? WHERE id = ?",
                        (now(), episode_id))
             self._exec(cur, "UPDATE relock_expectations SET status = 'void', resolved_at = ? "
                             "WHERE episode_id = ? AND status = 'open'", (now(), episode_id))
+            if event is not None:
+                self._insert_event(cur, event)
 
     def get_episode(self, episode_id: str) -> dict[str, Any]:
         with self._tx(write=False) as cur:
@@ -617,8 +656,9 @@ class SQLStore:
         r["started_at"], r["ended_at"] = ts(r["started_at"]), ts(r["ended_at"])
         return r
 
-    def add_retrievals(self, episode_id: str, query: str, hits: Sequence[tuple[str, int, int, float]]) -> None:
-        if not hits:
+    def add_retrievals(self, episode_id: str, query: str, hits: Sequence[tuple[str, int, int, float]], *,
+                       event: dict[str, Any] | None = None) -> None:
+        if not hits and event is None:
             return
         t = now()
         with self._tx() as cur:
@@ -626,6 +666,8 @@ class SQLStore:
                 self._exec(cur, "INSERT INTO relock_retrievals (id, episode_id, item_id, version, query, rank, score, at) "
                                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                            (new_id("ret"), episode_id, item_id, version, query, rank, float(score), t))
+            if event is not None:
+                self._insert_event(cur, event)
 
     def retrieved(self, episode_id: str) -> dict[str, int]:
         """Item id -> most recently recalled version within the episode."""
@@ -635,13 +677,15 @@ class SQLStore:
             return {r[0]: int(r[1]) for r in cur.fetchall()}
 
     # ------------------------------------------------------------------ expectations
-    def add_expectation(self, e: dict[str, Any]) -> None:
+    def add_expectation(self, e: dict[str, Any], *, event: dict[str, Any] | None = None) -> None:
         with self._tx() as cur:
             self._exec(cur, "INSERT INTO relock_expectations (id, episode_id, item_id, version, statement, clause_ids, "
                             "tool, check_spec, auto, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
                        (e["id"], e["episode_id"], e["item_id"], e["version"], e["statement"],
                         dumps(list(e.get("clause_ids") or ())), e.get("tool"), e.get("check_spec"),
                         bool(e.get("auto")), now()))
+            if event is not None:
+                self._insert_event(cur, event)
 
     def get_expectation(self, expectation_id: str) -> dict[str, Any]:
         with self._tx(write=False) as cur:

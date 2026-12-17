@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import time
 from typing import Any
 
 from ..types import StoreError
-from .sql import SQLStore
+from .sql import _INHERITED, SQLStore
+
+MAX_IDLE_READERS = 8
 
 
 class SQLiteStore(SQLStore):
@@ -26,6 +29,11 @@ class SQLiteStore(SQLStore):
             uri: open ``path`` as a URI; by default, when it starts with ``file:``.
         """
         super().__init__()
+        self._readers: list[Any] = []  # idle read connections
+        self._readers_lock = threading.Lock()
+        self._generation = 0  # advanced by close(): connections in use then are closed on return
+        self._reading: dict[int, int] = {}  # id(connection in use) -> its generation
+        self._wal = False
         self.path = os.fsdecode(path) if isinstance(path, (os.PathLike, bytes)) else path
         self.timeout = timeout
         self.uri = self.path.startswith("file:") if uri is None else uri
@@ -45,6 +53,51 @@ class SQLiteStore(SQLStore):
         with self._tx(write=False) as cur:
             cur.execute("PRAGMA database_list")
             return next(path for _, name, path in cur.fetchall() if name == "main")
+
+    # A plain file in WAL mode is read on connections of its own. On the one shared connection a
+    # recall would wait for every write in this process, including one that is itself waiting up
+    # to ``timeout`` for another process's lock. In-memory databases exist on one connection only,
+    # and what a URI's options allow isn't ours to assume, so those keep sharing it.
+    def _acquire_read(self) -> Any:
+        if not self._wal:
+            return self._acquire()
+        with self._readers_lock:
+            generation = self._generation
+            conn = self._readers.pop() if self._readers else None
+        if conn is None:
+            conn = self._open_connection()
+        with self._readers_lock:
+            self._reading[id(conn)] = generation
+        return conn
+
+    def _release(self, conn: Any, *, broken: bool) -> None:
+        with self._readers_lock:
+            generation = self._reading.pop(id(conn), None)
+            keep = not broken and generation == self._generation and len(self._readers) < MAX_IDLE_READERS
+            if generation is not None and keep:
+                self._readers.append(conn)
+        if generation is None:
+            super()._release(conn, broken=broken)
+        elif not keep:
+            self._discard(conn)
+
+    def close(self) -> None:
+        """Close every connection; reads in progress finish first. The store reopens on next use."""
+        with self._readers_lock:
+            self._generation += 1
+            idle, self._readers = self._readers, []
+        for conn in idle:
+            self._discard(conn)
+        super().close()
+
+    def _after_fork(self) -> None:
+        # In memory, a private copy of the database came along with the process: keep using it.
+        if self.path == "" or ":memory:" in self.path or "mode=memory" in self.path:
+            self._lock = threading.RLock()
+            return
+        super()._after_fork()
+        _INHERITED.extend(self._readers)
+        self._readers, self._reading, self._readers_lock = [], {}, threading.Lock()
 
     def _connect(self) -> Any:
         conn = sqlite3.connect(self.path or ":memory:", timeout=self.timeout, check_same_thread=False,
@@ -67,6 +120,8 @@ class SQLiteStore(SQLStore):
             try:
                 if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
                     conn.execute("PRAGMA journal_mode = WAL")
+                mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                self._wal = mode == "wal" and not self.uri  # some network file systems refuse WAL
                 return
             except sqlite3.OperationalError as e:
                 if "locked" not in str(e) or time.monotonic() > deadline:

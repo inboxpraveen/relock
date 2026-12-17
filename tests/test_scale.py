@@ -5,7 +5,10 @@ These tests count work (rows read, postings visited, model calls) instead of tim
 
 from __future__ import annotations
 
+import os
 import random
+
+import pytest
 
 import relock_memory as rl
 from relock_memory.retrieval import BM25Retriever
@@ -261,3 +264,84 @@ def test_indexes_reach_a_current_database_without_a_schema_change(tmp_path):
     assert "relock_errors_recent" in names and "relock_errors_item" not in names
     assert db.execute("SELECT v FROM relock_meta WHERE k = 'schema_version'").fetchone() == ("2",)
     db.close()
+
+
+# ---------------------------------------------------------------------- storage
+def test_reads_do_not_wait_for_a_write_held_up_by_another_process(tmp_path):
+    import sqlite3
+    import threading
+
+    m = rl.Memory(tmp_path / "r.db")
+    m.add("T", ["do x"], key="t")
+    other = sqlite3.connect(tmp_path / "r.db", isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")  # another process in the middle of a write
+    writer = threading.Thread(target=lambda: m.add("U", ["do y"], key="u"))
+    writer.start()
+    done = threading.Event()
+    reader = threading.Thread(target=lambda: (m.search("x"), m.get("t"), m.history("t"), done.set()))
+    reader.start()
+    try:
+        assert done.wait(10)  # the write itself would wait 30 s
+        assert writer.is_alive()
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+        writer.join()
+        reader.join()
+    assert m.get("u").text == "do y"
+    m.close()
+
+
+def test_a_closed_store_holds_no_files_and_reopens(tmp_path):
+    import threading
+
+    path = tmp_path / "c.db"
+    m = rl.Memory(path)
+    m.add("T", ["do x"], key="t")
+    threads = [threading.Thread(target=lambda: [m.get("t") for _ in range(20)]) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(m.store._readers) <= 8 and not m.store._reading
+    m.close()
+    path.rename(tmp_path / "moved.db")  # fails on Windows while any connection is open
+    (tmp_path / "moved.db").rename(path)
+    assert m.get("t").text == "do x"
+    m.close()
+
+
+def test_every_step_commits_with_its_audit_event(mem, orders, monkeypatch):
+    item, _ = orders
+    with mem.episode("task") as ep:
+        monkeypatch.setattr(type(mem.store), "_insert_event", lambda *a: (_ for _ in ()).throw(RuntimeError("full")))
+        for step in (lambda: ep.recall("orders"), lambda: ep.use(item), lambda: mem.episode("other")):
+            with pytest.raises(RuntimeError):
+                step()
+        assert not ep.labile  # nothing unlocked without a trace
+        assert mem.store.retrieved(ep.id) == {}
+        monkeypatch.undo()
+        ep.use(item)
+    assert mem.stats()["episodes"] == 1
+    assert [e["type"] for e in mem.events(episode_id=ep.id)] == ["relock", "recall", "episode_open"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_a_memory_opened_before_fork_works_in_both_processes(mem, orders):
+    """Pre-fork servers (gunicorn --preload) open the memory once, then fork workers."""
+    mem.search("orders")
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            mem.add("Child", ["from the child"], key="child")
+            code = 0 if mem.search("child")[0].item.key == "child" else 2
+        finally:
+            os._exit(code)
+    for i in range(20):
+        mem.add(f"P{i}", ["from the parent"], key=f"p{i}")
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+    assert mem.get("p19").text == "from the parent"
+    if ":memory:" not in repr(mem.store):  # an in-memory database was copied, not shared
+        assert mem.get("child").text == "from the child"

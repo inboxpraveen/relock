@@ -106,7 +106,7 @@ def test_failed_expectation_insert_does_not_leave_an_invisible_binding(mem, orde
     with mem.episode() as ep:
         ep.use(item)
         with monkeypatch.context() as mp:
-            def broken(_):
+            def broken(*args, **kwargs):
                 raise rl.StoreError("unavailable")
 
             mp.setattr(mem.store, "add_expectation", broken)
@@ -122,10 +122,10 @@ def test_http_episode_limit_includes_requests_in_progress(mem, monkeypatch):
     entered, finish = threading.Event(), threading.Event()
     create = mem.store.create_episode
 
-    def slow(*args):
+    def slow(*args, **kwargs):
         entered.set()
         assert finish.wait(5)
-        create(*args)
+        create(*args, **kwargs)
 
     monkeypatch.setattr(mem.store, "create_episode", slow)
     with ThreadPoolExecutor(1) as pool:

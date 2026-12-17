@@ -17,7 +17,7 @@ import time
 from typing import Any
 
 from ..types import StoreError
-from .sql import SQLStore
+from .sql import _INHERITED, SQLStore
 
 _INIT_LOCK_KEY = 0x72656C6B  # "relk": serialises schema creation across processes
 
@@ -100,6 +100,12 @@ class PostgresStore(SQLStore):
                 self._open -= 1
                 self._cv.notify()
             raise
+
+    def _after_fork(self) -> None:
+        super()._after_fork()
+        _INHERITED.extend(conn for conn, _last, _gen in self._idle)
+        self._cv = threading.Condition()
+        self._idle, self._gen, self._open = [], {}, 0
 
     def _usable(self, conn: Any, last_used: float) -> bool:
         if conn.closed or getattr(conn, "broken", False):

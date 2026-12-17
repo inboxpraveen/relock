@@ -89,9 +89,10 @@ class Episode:
         self._token: Any = None
         self._owner: Any = None  # the Toolkit that opened this episode for itself, if any
         self.summary: dict[str, Any] = {}
-        self.store.create_episode(self.id, task, self.meta)
+        event = self.store.make_event("episode_open", episode_id=self.id, data={"task": task, "meta": self.meta})
+        self.store.create_episode(self.id, task, self.meta, event=event)
         memory._register(self)
-        memory._emit("episode_open", episode_id=self.id, data={"task": task, "meta": self.meta})
+        memory._publish(event)
 
     # ------------------------------------------------------------------ lifecycle
     def __enter__(self) -> Episode:
@@ -151,15 +152,16 @@ class Episode:
         self._ensure_open()
         hits = self.memory._ranked_hits(query, k, kinds=kinds, tags=tags)
         stored_query = truncate(query, MAX_TEXT)
+        event = self.store.make_event("recall", episode_id=self.id, data={
+            "query": stored_query, "hits": [{"ref": h.item.ref, "version": h.item.version, "score": round(h.score, 4)}
+                                     for h in hits]})
         with self._lock:
             self._ensure_open()
             self.store.add_retrievals(self.id, stored_query,
-                                      [(h.item.id, h.item.version, h.rank, h.score) for h in hits])
+                                      [(h.item.id, h.item.version, h.rank, h.score) for h in hits], event=event)
             for h in hits:
                 self._labile[h.item.id] = h.item
-        self.memory._emit("recall", episode_id=self.id, data={
-            "query": stored_query, "hits": [{"ref": h.item.ref, "version": h.item.version, "score": round(h.score, 4)}
-                                     for h in hits]})
+        self.memory._publish(event)
         return Recall(query, hits)
 
     def use(self, ref: str | Item) -> Item:
@@ -168,12 +170,14 @@ class Episode:
         item = self.memory.get(ref.id if isinstance(ref, Item) else ref)
         if item.archived:
             raise NotFoundError(f"{item.ref} is archived")
+        event = self.store.make_event(
+            "recall", episode_id=self.id, item_id=item.id, version=item.version,
+            data={"query": f"use:{item.ref}", "hits": [{"ref": item.ref, "version": item.version}]})
         with self._lock:
             self._ensure_open()
-            self.store.add_retrievals(self.id, f"use:{item.ref}", [(item.id, item.version, 0, 1.0)])
+            self.store.add_retrievals(self.id, f"use:{item.ref}", [(item.id, item.version, 0, 1.0)], event=event)
             self._labile[item.id] = item
-        self.memory._emit("recall", episode_id=self.id, item_id=item.id, version=item.version,
-                          data={"query": f"use:{item.ref}", "hits": [{"ref": item.ref, "version": item.version}]})
+        self.memory._publish(event)
         return item
 
     def get(self, ref: str | Item | Hit) -> Item:
@@ -245,18 +249,20 @@ class Episode:
                 auto=_auto,
                 author=author,
             )
+            event = self.store.make_event(
+                "expect", episode_id=self.id, item_id=item.id, version=item.version,
+                data={"expectation_id": exp.id, "statement": exp.statement, "clauses": list(cited),
+                      "tool": tool, "auto": _auto, "author": author})
             self.store.add_expectation({
                 "id": exp.id, "episode_id": self.id, "item_id": item.id, "version": item.version,
                 "statement": exp.statement, "clause_ids": cited, "tool": tool,
                 "check_spec": getattr(exp.check, "spec", None), "auto": _auto,
-            })
+            }, event=event)
             self._expectations[exp.id] = exp
             self._n_expectations += 1
             if tool and not _auto:
                 self._explicit.setdefault((item.id, tool), []).append(exp.id)
-        self.memory._emit("expect", episode_id=self.id, item_id=item.id, version=item.version,
-                          data={"expectation_id": exp.id, "statement": exp.statement, "clauses": list(cited),
-                                "tool": tool, "auto": _auto, "author": author})
+        self.memory._publish(event)
         return exp
 
     def observe(
@@ -727,7 +733,8 @@ class Episode:
                     if self.policy.rewrite_on == "close":
                         for item_id in list(self._labile):
                             decisions.append(self._reconsolidate(item_id))
-                    self.store.close_episode(self.id)
+                    event = self.store.make_event("relock", episode_id=self.id, data=self._summarize(decisions))
+                    self.store.close_episode(self.id, event=event)
                 finally:
                     # Re-locked even when the store failed: nothing may write through it any more.
                     # (A row left open is marked abandoned by a later `relock prune`.)
@@ -735,18 +742,20 @@ class Episode:
                     self._expectations.clear()
                     self._in_flight.clear()
                     self._explicit.clear()
-                    self.summary = {
-                        "episode_id": self.id,
-                        "recalled": sorted(i.ref for i in self._labile.values()),
-                        "expectations": self._n_expectations,
-                        "rewrites": dict(self._rewrites),
-                        "close_decisions": [d.to_dict() for d in decisions if d.verdict is not Verdict.PENDING
-                                            or d.evidence > 0],
-                    }
+                    self.summary = self._summarize(decisions)
         finally:
             self.memory._unregister(self)
-        self.memory._emit("relock", episode_id=self.id, data=self.summary)
+        self.memory._publish(event)
         return self.summary
+
+    def _summarize(self, decisions: list[Decision]) -> dict[str, Any]:
+        return {
+            "episode_id": self.id,
+            "recalled": sorted(i.ref for i in self._labile.values()),
+            "expectations": self._n_expectations,
+            "rewrites": dict(self._rewrites),
+            "close_decisions": [d.to_dict() for d in decisions if d.verdict is not Verdict.PENDING or d.evidence > 0],
+        }
 
 
 def _rewriter_name(rewriter: Any) -> str:
