@@ -332,10 +332,18 @@ class SQLStore:
         return any(r[1] == column for r in cur.fetchall())
 
     def _exec(self, cur: Any, sql: str, params: Sequence[Any] = ()) -> Any:
+        cur.execute(self._sql(sql), self._params(params))
+        return cur
+
+    def _exec_many(self, cur: Any, sql: str, rows: Sequence[Sequence[Any]]) -> None:
+        if rows:
+            cur.executemany(self._sql(sql), [self._params(r) for r in rows])
+
+    @staticmethod
+    def _params(params: Sequence[Any]) -> tuple[Any, ...]:
         # Text that the database can't store (NUL, lone surrogates) is replaced, never fatal:
         # it arrives in tool errors and user content.
-        cur.execute(self._sql(sql), tuple(clean_text(p) if isinstance(p, str) else p for p in params))
-        return cur
+        return tuple(clean_text(p) if isinstance(p, str) else p for p in params)
 
     def _rows(self, cur: Any) -> list[dict[str, Any]]:
         cols = [d[0] for d in cur.description]
@@ -402,8 +410,8 @@ class SQLStore:
                 self._conn.close()
                 self._conn = None
 
-    def _bump(self, cur: Any, item_id: str) -> None:
-        """Advance the content revision and stamp it on the changed item (same transaction).
+    def _bump(self, cur: Any, *item_ids: str) -> None:
+        """Advance the content revision and stamp it on the changed items (same transaction).
 
         Bumps serialise on the meta row, so revisions become visible in order: a reader that
         sees revision R also sees every change stamped R or lower.
@@ -411,7 +419,8 @@ class SQLStore:
         self._exec(cur, "UPDATE relock_meta SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT) WHERE k = 'revision'")
         self._exec(cur, "SELECT v FROM relock_meta WHERE k = 'revision'")
         rev = int(cur.fetchone()[0])
-        self._exec(cur, "UPDATE relock_items SET rev = ? WHERE id = ?", (rev, item_id))
+        for chunk in _chunks(item_ids, 500):
+            self._exec(cur, f"UPDATE relock_items SET rev = ? WHERE id IN ({', '.join('?' * len(chunk))})", (rev, *chunk))
 
     def revision(self) -> int:
         with self._tx(write=False) as cur:
@@ -461,20 +470,52 @@ class SQLStore:
         )
 
     def create_item(self, item: Item, *, event: dict[str, Any] | None = None) -> Item:
-        with self._tx() as cur:
-            if item.key is not None:
-                self._exec(cur, "SELECT id FROM relock_items WHERE key = ?", (item.key,))
-                if cur.fetchone() is not None:
-                    raise ConflictError(f"an item with key {item.key!r} already exists")
-            t = item.created_at or now()
-            self._exec(cur, "INSERT INTO relock_items (id, key, current_version, archived, created_at, updated_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?)", (item.id, item.key, item.version, False, t, t))
-            self._exec(cur, f"INSERT INTO relock_versions ({_VERSION_COLS}) VALUES ({', '.join('?' * 23)})",
-                       self._version_params(item))
-            self._bump(cur, item.id)
-            if event is not None:
-                self._insert_event(cur, event)
+        self.create_items([item], events=[event] if event is not None else [])
         return item
+
+    def create_items(self, items: Sequence[Item], *, events: Sequence[dict[str, Any]] = ()) -> None:
+        """Create several items with their events in one transaction: all of them, or none."""
+        with self._tx() as cur:
+            taken = self._existing_keys(cur, [i.key for i in items if i.key is not None])
+            if taken:
+                raise ConflictError(f"an item with key {min(taken)!r} already exists")
+            # Version rows reference the item's; all get the revision this transaction makes.
+            times = [i.created_at or now() for i in items]
+            self._exec_many(cur, "INSERT INTO relock_items (id, key, current_version, archived, created_at, "
+                                 "updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            [(i.id, i.key, i.version, False, t, t) for i, t in zip(items, times)])
+            self._exec_many(cur, f"INSERT INTO relock_versions ({_VERSION_COLS}) VALUES ({', '.join('?' * 23)})",
+                            [self._version_params(i) for i in items])
+            self._bump(cur, *(i.id for i in items))
+            self._insert_events(cur, events)
+
+    def existing_keys(self, keys: Sequence[str]) -> set[str]:
+        """Which of these keys an item (archived or not) already has."""
+        with self._tx(write=False) as cur:
+            return self._existing_keys(cur, keys)
+
+    def _existing_keys(self, cur: Any, keys: Sequence[str]) -> set[str]:
+        found: set[str] = set()
+        for chunk in _chunks(keys, 500):
+            self._exec(cur, f"SELECT key FROM relock_items WHERE key IN ({', '.join('?' * len(chunk))})", chunk)
+            found.update(r[0] for r in cur.fetchall())
+        return found
+
+    def get_many(self, refs: Sequence[str]) -> list[Item]:
+        """The current version of each item, in the order given."""
+        by_ref: dict[str, Item] = {}
+        with self._tx(write=False) as cur:
+            for chunk in _chunks(list(dict.fromkeys(refs)), 400):
+                marks = ", ".join("?" * len(chunk))
+                self._exec(cur, self._select_versions(f"v.version = i.current_version AND (i.id IN ({marks}) "
+                                                      f"OR i.key IN ({marks}))"), (*chunk, *chunk))
+                found = [self._item_from(r) for r in self._rows(cur)]
+                by_ref.update((i.key, i) for i in found if i.key is not None and i.key not in by_ref)
+                by_ref.update((i.id, i) for i in found)  # an id wins over a key that equals it
+        missing = [r for r in refs if r not in by_ref]
+        if missing:
+            raise NotFoundError(f"no memory item {missing[0]!r}")
+        return [by_ref[r] for r in refs]
 
     def _select_versions(self, where: str) -> str:
         return (f"SELECT v.*, i.key AS key, i.archived AS archived FROM relock_versions v "
@@ -558,29 +599,42 @@ class SQLStore:
         review can only be consumed by that exact approval.
         """
         with self._tx() as cur:
-            self._exec(cur, "UPDATE relock_items SET current_version = ?, updated_at = ? "
-                            "WHERE id = ? AND current_version = ? AND archived = ?",
-                       (new.version, now(), new.id, expected_current,
-                        False if new.change_kind == "reconsolidate" else new.archived))
-            if cur.rowcount != 1:
-                raise ConflictError(f"{new.id} is no longer at version {expected_current} or its archive state changed")
-            if new.change_kind == "reconsolidate" and review_id is None:
-                # A review can arrive while an automatic rewriter is running.
-                self._require_no_review(cur, new.id, expected_current)
-            self._exec(cur, "UPDATE relock_versions SET status = 'superseded', superseded_by = ? "
-                            "WHERE item_id = ? AND version = ?", (new.version, new.id, expected_current))
-            self._exec(cur, f"INSERT INTO relock_versions ({_VERSION_COLS}) VALUES ({', '.join('?' * 23)})",
-                       self._version_params(new))
-            if new.evidence:
-                self._transition_evidence(cur, new.id, expected_current, new.evidence, review_id,
-                                          "consumed", f"v{new.version}")
-            self._exec(cur, "UPDATE relock_errors SET status = 'stale', reason = ? "
-                            "WHERE item_id = ? AND version = ? AND status = 'pending'",
-                       (stale_reason, new.id, expected_current))
+            self._commit_version(cur, new, expected_current, stale_reason, review_id)
             self._bump(cur, new.id)
             if event is not None:
                 self._insert_event(cur, event)
         return new
+
+    def commit_versions(self, changes: Sequence[tuple[Item, int, str]], *, events: Sequence[dict[str, Any]]) -> None:
+        """Commit several ``(new version, expected current version, stale reason)`` in one
+        transaction. If any item changed meanwhile, nothing is written."""
+        with self._tx() as cur:
+            for new, expected, why in sorted(changes, key=lambda c: c[0].id):  # one lock order: no deadlocks
+                self._commit_version(cur, new, expected, why, None)
+            self._bump(cur, *(new.id for new, _, _ in changes))
+            self._insert_events(cur, events)
+
+    def _commit_version(self, cur: Any, new: Item, expected_current: int, stale_reason: str,
+                        review_id: str | None) -> None:
+        self._exec(cur, "UPDATE relock_items SET current_version = ?, updated_at = ? "
+                        "WHERE id = ? AND current_version = ? AND archived = ?",
+                   (new.version, now(), new.id, expected_current,
+                    False if new.change_kind == "reconsolidate" else new.archived))
+        if cur.rowcount != 1:
+            raise ConflictError(f"{new.id} is no longer at version {expected_current} or its archive state changed")
+        if new.change_kind == "reconsolidate" and review_id is None:
+            # A review can arrive while an automatic rewriter is running.
+            self._require_no_review(cur, new.id, expected_current)
+        self._exec(cur, "UPDATE relock_versions SET status = 'superseded', superseded_by = ? "
+                        "WHERE item_id = ? AND version = ?", (new.version, new.id, expected_current))
+        self._exec(cur, f"INSERT INTO relock_versions ({_VERSION_COLS}) VALUES ({', '.join('?' * 23)})",
+                   self._version_params(new))
+        if new.evidence:
+            self._transition_evidence(cur, new.id, expected_current, new.evidence, review_id,
+                                      "consumed", f"v{new.version}")
+        self._exec(cur, "UPDATE relock_errors SET status = 'stale', reason = ? "
+                        "WHERE item_id = ? AND version = ? AND status = 'pending'",
+                   (stale_reason, new.id, expected_current))
 
     def counters(self, refs: Sequence[tuple[str, int]]) -> dict[tuple[str, int], dict[str, Any]]:
         """Current confidence counters for a few ``(item_id, version)`` pairs."""
@@ -662,10 +716,10 @@ class SQLStore:
             return
         t = now()
         with self._tx() as cur:
-            for item_id, version, rank, score in hits:
-                self._exec(cur, "INSERT INTO relock_retrievals (id, episode_id, item_id, version, query, rank, score, at) "
-                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (new_id("ret"), episode_id, item_id, version, query, rank, float(score), t))
+            self._exec_many(cur, "INSERT INTO relock_retrievals (id, episode_id, item_id, version, query, rank, "
+                                 "score, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            [(new_id("ret"), episode_id, item_id, version, query, rank, float(score), t)
+                             for item_id, version, rank, score in hits])
             if event is not None:
                 self._insert_event(cur, event)
 
@@ -859,9 +913,13 @@ class SQLStore:
                 "item_id": item_id, "version": version, "data": data or {}}
 
     def _insert_event(self, cur: Any, ev: dict[str, Any]) -> None:
-        self._exec(cur, "INSERT INTO relock_events (id, at, type, episode_id, item_id, version, data) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                   (ev["id"], ev["at"], ev["type"], ev["episode_id"], ev["item_id"], ev["version"], dumps(ev["data"])))
+        self._insert_events(cur, [ev])
+
+    def _insert_events(self, cur: Any, events: Sequence[dict[str, Any]]) -> None:
+        self._exec_many(cur, "INSERT INTO relock_events (id, at, type, episode_id, item_id, version, data) "
+                             "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [(ev["id"], ev["at"], ev["type"], ev["episode_id"], ev["item_id"], ev["version"],
+                          dumps(ev["data"])) for ev in events])
 
     def add_event(self, type_: str, **kw: Any) -> dict[str, Any]:
         ev = self.make_event(type_, **kw)

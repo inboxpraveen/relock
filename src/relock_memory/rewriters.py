@@ -66,11 +66,9 @@ class Rewriter(Protocol):
         ...
 
 
-def _overlap(a: str, b: str) -> float:
-    ta, tb = set(tokenize(a)), set(tokenize(b))
-    if not ta or not tb:
-        return 0.0
-    return len(ta & tb) / len(ta | tb)
+def _overlap(ta: set[str], tb: set[str]) -> float:
+    """Jaccard similarity of two sets of words."""
+    return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
 
 
 class HintRewriter:
@@ -110,12 +108,11 @@ class HintRewriter:
         pool = [c for c in clauses if request.editable is None or c.id in request.editable]
         if not pool:
             return Proposal([Op("add", text=chosen)], "no editable clause; adding correction", self.name)
-        scored = sorted(pool, key=lambda c: (-_overlap(c.text, chosen), clauses.index(c)))
-        target = scored[0]
-        if target.text.strip() == chosen:
-            return None
-        sim = _overlap(target.text, chosen)
-        best_overall = max(_overlap(c.text, chosen) for c in clauses)
+        words = set(tokenize(chosen))
+        similar = {c.id: _overlap(set(tokenize(c.text)), words) for c in clauses}
+        target = max(pool, key=lambda c: similar[c.id])  # the first of equals
+        sim = similar[target.id]
+        best_overall = max(similar.values())
         if best_overall > sim + 1e-9:
             return Proposal([Op("add", text=chosen)],
                             f"correction resembles a clause outside the editable set more than {target.id}; "

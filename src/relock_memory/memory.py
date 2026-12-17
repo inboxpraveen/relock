@@ -11,12 +11,12 @@ import logging
 import re
 import threading
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, TypeVar
 
 from ._util import new_id, now, parse_age, truncate
-from .delta import Op, apply, parse_ops, validate
+from .delta import DeltaError, Op, apply, parse_ops, validate
 from .delta import diff as clause_diff
 from .episode import Episode, eligible_evidence
 from .policy import WritePolicy
@@ -58,6 +58,8 @@ _CHANGE_WINDOW_S = 120.0
 Writers from relock < 0.3 don't stamp the revision on the item they change, so during a rolling
 upgrade their changes are found by time instead. The margin covers clock skew between hosts and
 slow transactions; re-reading an unchanged item is harmless."""
+
+_ITEM_FIELDS = frozenset({"title", "clauses", "key", "kind", "tags", "tools", "meta", "author"})
 
 _BULLET = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 
@@ -343,6 +345,20 @@ class Memory:
         elif exist_ok:
             log.warning("relock: add(%r, exist_ok=True) without a key creates a new item on every call; "
                         "pass key=... so a restart finds the existing item", title)
+        item, event = self._new_item(title, clauses, key=key, kind=kind, tags=tags, tools=tools, meta=meta,
+                                     author=author)
+        try:
+            self.store.create_item(item, event=event)
+        except ConflictError:
+            if exist_ok and key is not None:
+                return self._existing(key)
+            raise
+        self._publish(event)
+        return item
+
+    def _new_item(self, title: str, clauses: str | Iterable[str], *, key: str | None = None,
+                  kind: str = "procedure", tags: Sequence[str] = (), tools: Sequence[str] = (),
+                  meta: dict[str, Any] | None = None, author: str = "author") -> tuple[Item, dict[str, Any]]:
         texts = _clauses(clauses)
         tags, tools = _names(tags, "tags"), _names(tools, "tools")
         a, b = self.policy.new_version_prior
@@ -365,14 +381,67 @@ class Memory:
         )
         event = self.store.make_event("create", item_id=item.id, version=1, data={
             "key": key, "title": item.title, "clauses": [c.to_dict() for c in item.clauses]})
-        try:
-            self.store.create_item(item, event=event)
-        except ConflictError:
-            if exist_ok and key is not None:
-                return self._existing(key)
-            raise
-        self._publish(event)
-        return item
+        return item, event
+
+    def add_many(self, items: Iterable[Mapping[str, Any]], *, exist_ok: bool = False, author: str = "author",
+                 batch: int = 500) -> list[Item]:
+        """Create many items, far faster than one :meth:`add` each. Returns the ones created.
+
+        Each entry is a mapping of :meth:`add`'s arguments: ``title`` and ``clauses``, and any of
+        ``key``, ``kind``, ``tags``, ``tools``, ``meta`` and ``author``. All entries are checked
+        before anything is written. They are then stored ``batch`` at a time, one transaction
+        each, so that other processes can write in between.
+
+        With ``exist_ok=True`` an entry whose ``key`` exists is skipped and its item left as the
+        agent has corrected it, so an interrupted or repeated import picks up where it stopped.
+        Without it, a key that exists or appears twice raises before anything is written.
+        """
+        if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
+            raise ValueError("batch must be a whole number of at least 1")
+        fresh: list[tuple[Item, dict[str, Any]]] = []
+        seen: set[str] = set()
+        for n, entry in enumerate(items):
+            if not isinstance(entry, Mapping):
+                raise TypeError(f"item #{n} must be a mapping of Memory.add arguments, not {type(entry).__name__}")
+            unknown = set(entry) - _ITEM_FIELDS
+            if unknown or not {"title", "clauses"} <= set(entry):
+                problem = f"has unknown fields {sorted(map(str, unknown))}" if unknown else "needs a title and clauses"
+                raise ValueError(f"item #{n} {problem}; fields are {', '.join(sorted(_ITEM_FIELDS))}")
+            key = entry.get("key")
+            if key is not None and not isinstance(key, str):
+                raise TypeError(f"item #{n}: key must be a string, not {type(key).__name__}")
+            if key is not None and key in seen:
+                if exist_ok:
+                    continue
+                raise ValueError(f"item #{n} repeats the key {key!r}")
+            if key is not None:
+                seen.add(key)
+            try:
+                fresh.append(self._new_item(**{"author": author, **entry}))
+            except (TypeError, ValueError, AttributeError) as e:
+                error = ValueError if isinstance(e, ValueError) else TypeError
+                raise error(f"item #{n} ({truncate(str(entry['title']), 80)!r}): {e}") from e
+        taken = self.store.existing_keys(sorted(seen))
+        if taken and not exist_ok:
+            raise ConflictError(f"{len(taken)} key(s) already exist, such as {min(taken)!r}; nothing was added "
+                                "(exist_ok=True skips them)")
+        created: list[Item] = []
+        for at in range(0, len(fresh), batch):
+            while True:
+                chunk = [(i, ev) for i, ev in fresh[at:at + batch] if i.key not in taken]
+                try:
+                    if chunk:
+                        self.store.create_items([i for i, _ in chunk], events=[ev for _, ev in chunk])
+                    break
+                except ConflictError:  # another process added one of these keys meanwhile
+                    found = self.store.existing_keys([i.key for i, _ in chunk if i.key is not None])
+                    if not exist_ok or not found:
+                        raise
+                    taken |= found
+            for item, event in chunk:
+                self._publish(event)
+                created.append(item)
+        return created
 
     def _existing(self, key: str) -> Item:
         item = self.get(key)
@@ -459,18 +528,26 @@ class Memory:
     # ------------------------------------------------------------------ admin edits
     def _commit_admin(self, current: Item, clauses: tuple[Clause, ...], seq: int, *, kind: str,
                       reason: str, actor: str, delta: list[dict[str, Any]] | None, extra: dict[str, Any]) -> Item:
+        new, event = self._admin_version(current, clauses, seq, kind=kind, reason=reason, actor=actor, delta=delta,
+                                         extra=extra)
+        self.store.commit_version(new, expected_current=current.version, stale_reason=f"{kind} to v{new.version}",
+                                  event=event)
+        self._publish(event)
+        return new
+
+    def _admin_version(self, current: Item, clauses: tuple[Clause, ...], seq: int, *, kind: str, reason: str,
+                       actor: str, delta: list[dict[str, Any]] | None, extra: dict[str, Any],
+                       ) -> tuple[Item, dict[str, Any]]:
         a, b = self.policy.new_version_prior
-        new = replace(current, version=self.store.next_version_number(current.id), clauses=clauses,
+        # The current version is always the latest: every change, rollback included, appends one.
+        new = replace(current, version=current.version + 1, clauses=clauses,
                       clause_seq=seq, status="active", alpha=a, beta=b, confirmations=0, failures=0,
                       parent_version=current.version, superseded_by=None, change_kind=kind, delta=delta,
                       reason=reason or None, episode_id=None, evidence=(), author=actor, created_at=now())
         event = self.store.make_event(kind, item_id=current.id, version=new.version, data={
             "from_version": current.version, "to_version": new.version, "reason": reason, "actor": actor,
             "changes": clause_diff(current.clauses, new.clauses), **extra})
-        self.store.commit_version(new, expected_current=current.version, stale_reason=f"{kind} to v{new.version}",
-                                  event=event)
-        self._publish(event)
-        return new
+        return new, event
 
     # ------------------------------------------------------------------ review
     def reviews(self) -> list[dict[str, Any]]:
@@ -531,13 +608,39 @@ class Memory:
 
     def edit(self, ref: str, ops: Sequence[Op | dict[str, Any]], *, reason: str = "", actor: str = "admin") -> Item:
         """A deliberate human/admin edit. Bypasses evidence gates; still versioned and audited."""
-        current = self.get(ref)
-        parsed = parse_ops(ops)
-        validate(current.clauses, parsed, max_ops=max(self.policy.max_ops, len(parsed)),
-                 max_clause_chars=self.policy.max_clause_chars)
-        clauses, seq = apply(current.clauses, parsed, current.clause_seq)
-        return self._commit_admin(current, clauses, seq, kind="manual", reason=reason, actor=actor,
-                                  delta=[o.to_dict() for o in parsed], extra={})
+        return self.edit_many({ref: ops}, reason=reason, actor=actor)[0]
+
+    def edit_many(self, edits: Mapping[str, Sequence[Op | dict[str, Any]]], *, reason: str = "",
+                  actor: str = "admin") -> list[Item]:
+        """Edit several items together: ``{ref: ops}``. Every edit is applied, or none is.
+
+        Use it for one change that several procedures share, such as a renamed endpoint, so that
+        no agent recalls a half-updated set. An invalid edit raises
+        :class:`~relock_memory.delta.DeltaError`, and an item that changed meanwhile raises
+        :class:`ConflictError`; memory is then as it was. Returns the new versions in order.
+        """
+        currents = self.store.get_many(list(edits))
+        if len({c.id for c in currents}) < len(currents):
+            raise ValueError("an item is named twice, by its id and its key; give it one list of ops")
+        staged = []
+        for current, (ref, ops) in zip(currents, edits.items()):
+            try:
+                parsed = parse_ops(ops)
+                validate(current.clauses, parsed, max_ops=max(self.policy.max_ops, len(parsed)),
+                         max_clause_chars=self.policy.max_clause_chars)
+            except DeltaError as e:
+                if len(edits) == 1:
+                    raise
+                raise DeltaError(f"{ref}: {e}") from e
+            clauses, seq = apply(current.clauses, parsed, current.clause_seq)
+            new, event = self._admin_version(current, clauses, seq, kind="manual", reason=reason, actor=actor,
+                                             delta=[o.to_dict() for o in parsed], extra={})
+            staged.append((new, current.version, f"manual to v{new.version}", event))
+        if staged:
+            self.store.commit_versions([s[:3] for s in staged], events=[s[3] for s in staged])
+        for *_, event in staged:
+            self._publish(event)
+        return [s[0] for s in staged]
 
     def rollback(self, ref: str, to_version: int, *, reason: str = "", actor: str = "admin") -> Item:
         """Restore an earlier version's content as a *new* version. History is never destroyed."""

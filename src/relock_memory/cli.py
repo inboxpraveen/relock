@@ -56,6 +56,46 @@ def cmd_add(args: argparse.Namespace, mem: Memory) -> int:
     return 0
 
 
+def cmd_import(args: argparse.Namespace, mem: Memory) -> int:
+    from .importers import read_items
+
+    entries: list[dict[str, Any]] = []
+    source: dict[str, str] = {}
+    for path in args.file:
+        found = read_items(path, prefix=args.prefix, tools=args.tool or (), tags=args.tag or (), kind=args.kind)
+        if not found:
+            print(f"warning: nothing to import in {path}", file=sys.stderr)
+        for e in found:
+            other = source.setdefault(e["key"], path)
+            if other != path:  # say, the AGENTS.md of two packages: skipping one would lose it silently
+                print(f"error: {other} and {path} both have an item {e['key']!r}; import them one at a time, "
+                      "each with its own --prefix", file=sys.stderr)
+                return 2
+        entries += found
+    if args.dry_run:
+        known = mem.store.existing_keys([e["key"] for e in entries])
+        if args.json:
+            _out([{**e, "exists": e["key"] in known} for e in entries])
+            return 0
+        for e in entries:
+            print(f"{'= ' if e['key'] in known else '+ '}{e['key']}  {e['title']}"
+                  + (f"  tools={','.join(e['tools'])}" if e.get("tools") else ""))
+            for c in e["clauses"]:
+                print(f"    - {c}")
+        print(f"{len(entries)} item(s), {len(known)} already in memory; nothing was written")
+        return 0
+    created = mem.add_many(entries, exist_ok=True, author="import")
+    if args.json:
+        _out([i.to_dict() for i in created])
+        return 0
+    print(f"imported {len(created)} item(s); {len(entries) - len(created)} already in memory, left as they are")
+    idle = sum(1 for i in created if not i.tools)
+    if idle:
+        print(f"{idle} item(s) name no tool, so tool outcomes can't confirm or correct them by themselves. "
+              "Pass --tool NAME for each of your tools to link the items that mention it.")
+    return 0
+
+
 def cmd_ls(args: argparse.Namespace, mem: Memory) -> int:
     items = mem.items(include_archived=args.all)
     if args.json:
@@ -383,6 +423,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--tag", action="append")
     sp.add_argument("--tool", action="append", help="tool name this item governs (repeatable)")
     sp.add_argument("--exist-ok", action="store_true")
+    sp.add_argument("--json", action="store_true")
+
+    sp = add("import", cmd_import, "Import rules files (CLAUDE.md, AGENTS.md, .cursorrules) or JSON memory exports.")
+    sp.add_argument("file", nargs="+", help="Markdown, .json or .jsonl; items already imported are left as they are")
+    sp.add_argument("--tool", action="append", metavar="NAME",
+                    help="link items that mention this tool to its outcomes (repeatable)")
+    sp.add_argument("--tag", action="append", help="tag every imported item (repeatable)")
+    sp.add_argument("--kind", help="kind of items that don't bring their own (default: procedure)")
+    sp.add_argument("--prefix", help="start of the derived keys (default: the file's name)")
+    sp.add_argument("--dry-run", action="store_true", help="show what would be imported")
     sp.add_argument("--json", action="store_true")
 
     sp = add("ls", cmd_ls, "List active items.")

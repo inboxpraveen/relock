@@ -157,22 +157,28 @@ def validate(
 
 def apply(clauses: Sequence[Clause], ops: Sequence[Op], clause_seq: int) -> tuple[tuple[Clause, ...], int]:
     """Apply validated ops. Returns the new clauses and the advanced clause id counter."""
-    out = list(clauses)
     seq = clause_seq
+    text: dict[str, str] = {c.id: c.text for c in clauses}  # removed clauses leave it
+    end: list[Clause] = []
+    after: dict[str, list[Clause]] = {}  # clause id -> clauses added right after it, latest first
     for op in ops:
         if op.op == "replace":
-            out = [Clause(c.id, op.text or "") if c.id == op.id else c for c in out]
+            text[op.id or ""] = op.text or ""
         elif op.op == "remove":
-            out = [c for c in out if c.id != op.id]
+            del text[op.id or ""]
         elif op.op == "add":
             seq += 1
             new = Clause(f"c{seq}", op.text or "")
             if op.after is None:
-                out.append(new)
+                end.append(new)
             else:
-                idx = next(i for i, c in enumerate(out) if c.id == op.after)
-                out.insert(idx + 1, new)
-    return tuple(out), seq
+                after.setdefault(op.after, []).append(new)
+    out: list[Clause] = []
+    for c in clauses:
+        if c.id in text:
+            out.append(c if text[c.id] == c.text else Clause(c.id, text[c.id]))
+        out.extend(reversed(after.get(c.id, ())))  # kept even if a later op removed c
+    return tuple(out + end), seq
 
 
 def diff(old: Sequence[Clause], new: Sequence[Clause]) -> list[dict[str, Any]]:
