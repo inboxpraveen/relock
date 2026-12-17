@@ -1018,13 +1018,15 @@ class SQLStore:
                                 f"WHERE status = 'open' AND episode_id IN ({marks})", (now(), *chunk))
 
         ended = "e.status <> 'open' AND COALESCE(e.ended_at, e.started_at) < ?"
-        while True:  # whole episodes, one batch per transaction
+        after = ""
+        while True:  # whole episodes, one batch per transaction, continuing where the last one ended
             with self._tx() as cur:
-                self._exec(cur, f"SELECT e.id FROM relock_episodes e WHERE {ended} AND {self._UNREFERENCED} "
-                                f"LIMIT {int(batch)}", (cutoff,))
+                self._exec(cur, f"SELECT e.id FROM relock_episodes e WHERE {ended} AND e.id > ? "
+                                f"AND {self._UNREFERENCED} ORDER BY e.id LIMIT {int(batch)}", (cutoff, after))
                 ids = [r[0] for r in cur.fetchall()]
                 if not ids:
                     break
+                after = ids[-1]
                 marks = ", ".join("?" * len(ids))
                 for table, key in (("errors", "errors"), ("expectations", "expectations"),
                                    ("retrievals", "retrievals")):

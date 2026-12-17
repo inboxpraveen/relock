@@ -649,6 +649,7 @@ class _Server(ThreadingHTTPServer):
     """A thread per connection, at most ``max_connections`` at once (the rest wait to be accepted)."""
 
     daemon_threads = True
+    request_queue_size = 256  # connections waiting to be accepted; the default, 5, refuses bursts
 
     def __init__(self, addr: tuple[str, int], handler: type[BaseHTTPRequestHandler], *,
                  max_connections: int = MAX_CONNECTIONS) -> None:
@@ -703,6 +704,15 @@ def make_server(memory: Memory, host: str = "127.0.0.1", port: int = 8765, *, to
     return server, svc
 
 
+def _warm(memory: Memory) -> None:
+    try:
+        started = time.monotonic()
+        n = memory.warm()
+        log.info("loaded %d item(s) in %.1fs", n, time.monotonic() - started)
+    except Exception as e:  # the first recall loads them instead, and reports any lasting problem
+        log.warning("could not load memory ahead of the first recall: %s", e)
+
+
 def serve(db: str | None = None, *, host: str = "127.0.0.1", port: int = 8765, token: str | None = None,
           rewriter: Any = None, idle_timeout: float | None = 1800.0, k: int = 3,
           policy: WritePolicy | None = None) -> None:
@@ -710,6 +720,8 @@ def serve(db: str | None = None, *, host: str = "127.0.0.1", port: int = 8765, t
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     memory = Memory(db, rewriter=rewriter, policy=policy)
     server, svc = make_server(memory, host, port, token=token, idle_timeout=idle_timeout, k=k)
+    # In the background, so health checks are answered at once; a recall that comes first waits for it.
+    threading.Thread(target=_warm, args=(memory,), name="relock-warm", daemon=True).start()
     where = f"http://{host}:{server.server_address[1]}"
     print(f"relock {__version__} serving {where}/v1 (OpenAPI: {where}/v1/openapi.json)"
           f"{'' if token else ' - no token: loopback only'}", flush=True)

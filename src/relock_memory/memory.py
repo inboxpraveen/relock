@@ -398,6 +398,17 @@ class Memory:
         """Read-only retrieval. Unlike :meth:`Episode.recall` it does not unlock anything."""
         return self._ranked_hits(query, k)
 
+    def warm(self) -> int:
+        """Load the active items and build the search index now, and return how many there are.
+
+        Otherwise the first recall does it, which takes seconds on a memory of tens of thousands
+        of items. Call it when your process starts, before it takes traffic.
+        """
+        items = self._active_items()
+        if items:
+            rank_items(self.retriever, items[0].title, items, 1)
+        return len(items)
+
     def archive(self, ref: str, archived: bool = True) -> None:
         event = self.store.make_event("archive" if archived else "unarchive", item_id=self.store.resolve(ref))
         self.store.set_archived(ref, archived, event=event)

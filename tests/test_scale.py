@@ -345,3 +345,58 @@ def test_a_memory_opened_before_fork_works_in_both_processes(mem, orders):
     assert mem.get("p19").text == "from the parent"
     if ":memory:" not in repr(mem.store):  # an in-memory database was copied, not shared
         assert mem.get("child").text == "from the child"
+
+
+def test_prune_goes_through_the_episodes_once(mem, orders, monkeypatch):
+    """Episodes that must stay are not looked at again for every batch that is deleted."""
+    item, _ = orders
+    for i in range(12):
+        with mem.episode(f"e{i}") as ep:
+            ep.use(item)
+            if i % 3 == 0:  # pending evidence: stays
+                ep.check(item, False, "wrong")
+    seen = []
+    real = type(mem.store)._exec
+
+    def spy(self, cur, sql, params=()):
+        if sql.startswith("SELECT e.id") and "LIMIT" in sql:
+            seen.append(params[-1])
+        return real(self, cur, sql, params)
+    monkeypatch.setattr(type(mem.store), "_exec", spy)
+    cutoff = "2999-01-01T00:00:00+00:00"
+    counts = mem.store.prune(cutoff, keep_events=("create",), batch=2)
+    assert counts["episodes"] == 8 and mem.stats()["episodes"] == 4
+    assert len(set(seen[:5])) == 5  # each batch starts after the last
+
+
+# ---------------------------------------------------------------------- servers
+def test_warm_loads_the_index_before_the_first_recall(mem, orders, monkeypatch):
+    assert mem.warm() == 2
+    monkeypatch.setattr(BM25Retriever, "_add", lambda *a: pytest.fail("indexed again"))
+    assert mem.search("fetch orders")
+    assert rl.Memory(":memory:").warm() == 0
+
+
+def test_the_http_server_queues_a_burst_of_connections(mem):
+    import http.client
+    import threading
+
+    from relock_memory.integrations.http import make_server
+
+    server, svc = make_server(mem, port=0)
+    port = server.server_address[1]
+    # Not serving yet: every connection has to fit in the listen queue.
+    conns = [http.client.HTTPConnection("127.0.0.1", port, timeout=20) for _ in range(60)]
+    try:
+        for c in conns:
+            c.connect()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        for c in conns:
+            c.request("GET", "/v1/health")
+        assert {c.getresponse().status for c in conns} == {200}
+    finally:
+        for c in conns:
+            c.close()
+        server.shutdown()
+        server.server_close()
+        svc.close_all()
