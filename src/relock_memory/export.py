@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from .episode import REWRITER_EVIDENCE, _trusted_citations, evidence_for_rewriter, trusted_task
+from .episode import _for_prompt, _trusted_citations, evidence_for_rewriter, trusted_task
 from .memory import Memory
 from .rewriters import RewriteRequest, build_prompt
 from .stores.sqlite import SQLiteStore
@@ -51,7 +51,7 @@ def rewrite_records(memory: Memory) -> Iterator[dict[str, Any]]:
         if policy.edit_scope == "cited":  # as the episode does: only trusted citations narrow the edit
             cited = {c for e in errors for c in _trusted_citations(e, policy)}
             editable = frozenset(cited) if cited else None
-        request = RewriteRequest(item=old, evidence=evidence[-REWRITER_EVIDENCE:], editable=editable,
+        request = RewriteRequest(item=old, evidence=_for_prompt(evidence), editable=editable,
                                  task=_episode_task(memory, new.episode_id), max_ops=policy.max_ops,
                                  max_clause_chars=policy.max_clause_chars)
         yield {

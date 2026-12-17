@@ -125,7 +125,6 @@ CREATE TABLE IF NOT EXISTS relock_errors (
     resolved_ref TEXT,
     created_at {ts} NOT NULL
 );
-CREATE INDEX IF NOT EXISTS relock_errors_item ON relock_errors (item_id, version, status);
 CREATE TABLE IF NOT EXISTS relock_events (
     id TEXT PRIMARY KEY,
     at {ts} NOT NULL,
@@ -149,6 +148,23 @@ CREATE INDEX IF NOT EXISTS relock_versions_episode ON relock_versions (episode_i
 _DDL_LATE = """
 CREATE INDEX IF NOT EXISTS relock_items_rev ON relock_items (rev);
 CREATE INDEX IF NOT EXISTS relock_items_updated ON relock_items (updated_at);
+"""
+
+INDEX_SET = 1
+"""Which set of indexes the database has, recorded apart from the schema version: older relock
+versions refuse a newer schema but work with any indexes, so replicas can be upgraded one by one."""
+
+# Reading an item's evidence must not slow down as failures without a known fix pile up. Queries
+# repeat the WHERE of the partial indexes literally, so that both databases can use them.
+_DECLINED = "type IN ('declined', 'invalid_edit', 'rewriter_error')"
+_DDL_INDEXES = f"""
+CREATE INDEX IF NOT EXISTS relock_errors_recent ON relock_errors (item_id, version, status, created_at, id);
+CREATE INDEX IF NOT EXISTS relock_errors_reviewed ON relock_errors (item_id, version, status, resolved_ref)
+    WHERE status = 'pending' AND resolved_ref IS NOT NULL;
+CREATE INDEX IF NOT EXISTS relock_errors_authoritative ON relock_errors (item_id, version, status, created_at)
+    WHERE status = 'pending' AND authoritative;
+CREATE INDEX IF NOT EXISTS relock_events_declined ON relock_events (item_id, version, at) WHERE {_DECLINED};
+DROP INDEX IF EXISTS relock_errors_item;
 """
 
 _VERSION_COLS = (
@@ -314,6 +330,7 @@ class SQLStore:
             self._init_lock(cur)
             version = self._schema_version(cur)
             if version == SCHEMA_VERSION:
+                self._create_indexes(cur)
                 return
             if version is not None and version > SCHEMA_VERSION:
                 raise StoreError(f"{self!r}: the database uses relock schema v{version}, newer than this "
@@ -329,6 +346,20 @@ class SQLStore:
             for stmt in (s.strip() for s in _DDL_LATE.split(";")):
                 if stmt:
                     cur.execute(stmt)
+            self._create_indexes(cur)
+
+    def _create_indexes(self, cur: Any) -> None:
+        self._exec(cur, "SELECT v FROM relock_meta WHERE k = 'indexes'")
+        row = cur.fetchone()
+        if row is not None and int(row[0]) >= INDEX_SET:
+            return
+        for stmt in (s.strip() for s in _DDL_INDEXES.split(";")):
+            if stmt:
+                cur.execute(stmt)
+        if row is None:
+            self._exec(cur, "INSERT INTO relock_meta (k, v) VALUES ('indexes', ?)", (str(INDEX_SET),))
+        else:
+            self._exec(cur, "UPDATE relock_meta SET v = ? WHERE k = 'indexes'", (str(INDEX_SET),))
 
     def _migrate(self, cur: Any, from_version: int) -> None:
         if from_version < 2 and not self._has_column(cur, "relock_items", "rev"):
@@ -682,12 +713,50 @@ class SQLStore:
             params.append(status)
         with self._tx(write=False) as cur:
             self._exec(cur, f"SELECT * FROM relock_errors WHERE {' AND '.join(where)} ORDER BY created_at, id", params)
-            rows = self._rows(cur)
+            return self._errors_from(cur)
+
+    def _errors_from(self, cur: Any) -> list[dict[str, Any]]:
+        rows = self._rows(cur)
         for r in rows:
             r["diff"] = loads(r["diff"])
             r["authoritative"] = bool(r["authoritative"])
             r["created_at"] = ts(r["created_at"])
         return rows
+
+    def recent_pending(self, item_id: str, version: int, limit: int, *, before: dict[str, Any] | None = None,
+                       episode_id: str | None = None) -> list[dict[str, Any]]:
+        """The newest ``limit`` pending errors of a version, newest first.
+
+        ``before`` continues after the last error of an earlier page; ``episode_id`` keeps one
+        episode's. The caller adds :meth:`authoritative_pending`, which no limit may hide.
+        """
+        where, params = "item_id = ? AND version = ? AND status = 'pending'", [item_id, version]
+        if episode_id is not None:
+            where += " AND episode_id = ?"
+            params.append(episode_id)
+        if before is not None:
+            where += " AND (created_at < ? OR (created_at = ? AND id < ?))"
+            params += [before["created_at"], before["created_at"], before["id"]]
+        with self._tx(write=False) as cur:
+            # The inner query sorts only ids, so a long backlog never has its payloads read.
+            self._exec(cur, f"SELECT * FROM relock_errors WHERE id IN (SELECT id FROM relock_errors WHERE {where} "
+                            "ORDER BY created_at DESC, id DESC LIMIT ?) ORDER BY created_at DESC, id DESC",
+                       (*params, int(limit)))
+            return self._errors_from(cur)
+
+    def authoritative_pending(self, item_id: str, version: int) -> list[dict[str, Any]]:
+        with self._tx(write=False) as cur:
+            self._exec(cur, "SELECT * FROM relock_errors WHERE item_id = ? AND version = ? AND status = 'pending' "
+                            "AND authoritative", (item_id, version))
+            return self._errors_from(cur)
+
+    def open_review(self, item_id: str, version: int) -> str | None:
+        """Id of the proposal awaiting review for this version, if any."""
+        with self._tx(write=False) as cur:
+            self._exec(cur, "SELECT resolved_ref FROM relock_errors WHERE item_id = ? AND version = ? "
+                            "AND status = 'pending' AND resolved_ref IS NOT NULL LIMIT 1", (item_id, version))
+            row = cur.fetchone()
+            return row[0] if row else None
 
     def errors_by_ids(self, ids: Sequence[str]) -> list[dict[str, Any]]:
         if not ids:
@@ -697,12 +766,8 @@ class SQLStore:
             for chunk in _chunks(list(dict.fromkeys(ids)), 500):
                 marks = ", ".join("?" * len(chunk))
                 self._exec(cur, f"SELECT * FROM relock_errors WHERE id IN ({marks})", chunk)
-                rows.extend(self._rows(cur))
+                rows.extend(self._errors_from(cur))
         rows.sort(key=lambda r: (r["created_at"], r["id"]))
-        for r in rows:
-            r["diff"] = loads(r["diff"])
-            r["authoritative"] = bool(r["authoritative"])
-            r["created_at"] = ts(r["created_at"])
         return rows
 
     def set_error_status(self, ids: Sequence[str], status: str, reason: str | None = None, *,
@@ -836,6 +901,17 @@ class SQLStore:
             r["data"] = loads(r["data"])
             r["at"] = ts(r["at"])
         return rows
+
+    def last_decline(self, item_id: str, version: int, *, since: str) -> dict[str, Any] | None:
+        """The last time, at or after ``since``, that the rewriter gave no usable edit for a version."""
+        with self._tx(write=False) as cur:
+            self._exec(cur, f"SELECT * FROM relock_events WHERE item_id = ? AND version = ? AND at >= ? "
+                            f"AND {_DECLINED} ORDER BY at DESC, id DESC LIMIT 1", (item_id, version, since))
+            rows = self._rows(cur)
+        if not rows:
+            return None
+        rows[0]["data"], rows[0]["at"] = loads(rows[0]["data"]), ts(rows[0]["at"])
+        return rows[0]
 
     def stats(self) -> dict[str, int]:
         out: dict[str, int] = {}

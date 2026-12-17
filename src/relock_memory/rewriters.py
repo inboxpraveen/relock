@@ -10,6 +10,7 @@ size class: one item, explicit clause ids, strict JSON, one worked example.
 from __future__ import annotations
 
 import logging
+import threading
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -181,6 +182,7 @@ def build_prompt(request: RewriteRequest) -> str:
 
 
 _DEFAULT_FALLBACK: Any = object()
+LLM_CALL_FAILED = "llm call failed"
 
 
 class LLMRewriter:
@@ -210,7 +212,17 @@ class LLMRewriter:
         self.max_attempts = max(1, int(max_attempts))
         self.fallback: Rewriter | None = HintRewriter() if fallback is _DEFAULT_FALLBACK else fallback
         self.name = name or f"llm:{getattr(llm, 'model', getattr(llm, '__name__', 'callable'))}"
-        self.last_error: str | None = None
+        self._local = threading.local()
+
+    @property
+    def last_error(self) -> str | None:
+        """What went wrong in this thread's last :meth:`propose`. Episodes in other threads share
+        the rewriter, and one's failure must not be reported as another's."""
+        return getattr(self._local, "error", None)
+
+    @last_error.setter
+    def last_error(self, value: str | None) -> None:
+        self._local.error = value
 
     def propose(self, request: RewriteRequest) -> Proposal | None:
         self.last_error = None
@@ -222,7 +234,7 @@ class LLMRewriter:
             try:
                 raw = self.llm(prompt + feedback)
             except Exception as e:  # endpoint down, auth error...: don't crash the agent's episode
-                self.last_error = f"llm call failed: {type(e).__name__}: {e}"
+                self.last_error = f"{LLM_CALL_FAILED}: {type(e).__name__}: {e}"
                 log.warning("relock rewriter %s: the LLM call failed on item %s v%d (%s: %s)", self.name,
                             request.item.ref, request.item.version, type(e).__name__, e)
                 break
@@ -238,6 +250,7 @@ class LLMRewriter:
                 ops = parse_ops([found] if isinstance(found, dict) else (found or []))
                 rationale = str(data.get("rationale") or "")
                 if not ops:
+                    self.last_error = None  # an earlier invalid attempt is not why
                     return None
                 validate(request.item.clauses, ops, editable=editable,
                          max_ops=request.max_ops, max_clause_chars=request.max_clause_chars)
@@ -248,7 +261,7 @@ class LLMRewriter:
                     f"\n\nYour previous reply was rejected: {e}.\n"
                     f"Previous reply: {truncate(raw, 400)}\nReply again with one valid JSON object only."
                 )
-        if self.last_error and not self.last_error.startswith("llm call failed"):
+        if self.last_error and not self.last_error.startswith(LLM_CALL_FAILED):
             log.warning("relock rewriter %s: no valid edit for item %s v%d after %d attempt(s); last problem: %s",
                         self.name, request.item.ref, request.item.version, self.max_attempts, self.last_error)
         if self.fallback is None:

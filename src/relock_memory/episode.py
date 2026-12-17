@@ -10,10 +10,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from ._util import new_id, short_repr, truncate
@@ -21,7 +23,7 @@ from .checks import as_check, succeeds
 from .delta import DeltaError, apply, validate
 from .delta import diff as clause_diff
 from .policy import WritePolicy
-from .rewriters import Evidence, RewriteRequest
+from .rewriters import LLM_CALL_FAILED, Evidence, RewriteRequest
 from .signals import ErrorClass, Signal, Source, classify_exception
 from .types import (
     ConflictError,
@@ -47,7 +49,17 @@ MAX_TEXT = 2000
 """Longest error message, reason or query text stored in the ledger; longer text is cut."""
 
 REWRITER_EVIDENCE = 20
-"""Most recent pending errors shown to the rewriter for one rewrite (all of them are consumed)."""
+"""Most pending errors shown to the rewriter for one rewrite: authoritative ones, then the newest."""
+
+EVIDENCE_PAGE = 50
+"""Pending errors read at a time. One page is normally all a decision needs, so a procedure that
+keeps failing without a known fix doesn't cost more with every failure."""
+
+RETRY_DECLINED_S = 3600.0
+RETRY_UNREACHABLE_S = 60.0
+"""How long a rewriter that declined (or could not be reached) is not asked about the same item
+version again, unless a new correction arrives or the evidence has doubled. The ledger holds the
+last answer, so the wait covers every episode and process. See :meth:`Episode._recently_declined`."""
 
 _MISSING: Any = object()
 
@@ -73,7 +85,6 @@ class Episode:
         self._in_flight: set[str] = set()  # explicit predictions reserved by a running tool
         self._n_expectations = 0
         self._rewrites: Counter[str] = Counter()
-        self._declined: dict[str, tuple[str, ...]] = {}
         self._claims: Counter[str] = Counter()  # tools whose outcome a framework callback is recording
         self._token: Any = None
         self._owner: Any = None  # the Toolkit that opened this episode for itself, if any
@@ -345,9 +356,13 @@ class Episode:
             self._record_outcome(exp, signal, outcome, "confirm_ignored",
                                  {"expectation_id": exp.id, "source": signal.source.value})
             return Observation(exp.id, True, reason, d)
-        pending = eligible_evidence(self.store.errors(exp.item_id, exp.version, status="pending"), self.policy,
-                                    for_confirmation=True)
-        corrected = [e for e in pending if e["episode_id"] == self.id and e["diff"].get("tool") == exp.tool
+        rows = self.store.recent_pending(exp.item_id, exp.version, EVIDENCE_PAGE)
+        own = [e for e in rows if e["episode_id"] == self.id]
+        if len(rows) == EVIDENCE_PAGE:  # other episodes' newer errors can push this one's off the page
+            own = self.store.recent_pending(exp.item_id, exp.version, EVIDENCE_PAGE, episode_id=self.id)
+        pending = eligible_evidence(rows[::-1], self.policy, for_confirmation=True)
+        corrected = [e for e in eligible_evidence(own[::-1], self.policy, for_confirmation=True)
+                     if e["diff"].get("tool") == exp.tool
                      and evidence_for_rewriter(e, self.policy).correction]
         if corrected:
             # This task already failed here with a stated fix: a success now most likely followed
@@ -435,9 +450,41 @@ class Episode:
 
     # ------------------------------------------------------------------ reconsolidation
     def _evidence_level(self, item_id: str, version: int) -> tuple[float, float]:
-        pending = eligible_evidence(self.store.errors(item_id, version, status="pending"), self.policy)
-        current = self.memory.get(item_id, version)
-        return sum(e["weight"] for e in pending), self.policy.required_evidence(current.confirmations)
+        required = self.policy.required_evidence(self.memory.get(item_id, version).confirmations)
+        return sum(e["weight"] for e in self._pending_evidence(item_id, version, required)), required
+
+    def _pending_evidence(self, item_id: str, version: int, required: float) -> list[dict[str, Any]]:
+        """Evidence this policy admits, oldest first: the newest errors, as many as reach ``required``
+        (in whole pages), and every authoritative correction. A commit retires the rest as stale."""
+        found = {e["id"]: e for e in eligible_evidence(
+            self.store.authoritative_pending(item_id, version), self.policy)}
+        page: list[dict[str, Any]] = []
+        while True:
+            page = self.store.recent_pending(item_id, version, EVIDENCE_PAGE, before=page[-1] if page else None)
+            found.update((e["id"], e) for e in eligible_evidence(page, self.policy))
+            if len(page) < EVIDENCE_PAGE or sum(e["weight"] for e in found.values()) >= required:
+                return sorted(found.values(), key=lambda e: (e["created_at"], e["id"]))
+
+    def _recently_declined(self, item: Item, pending: list[dict[str, Any]], evidence: float,
+                           corrections: list[str]) -> str | None:
+        """Why the rewriter should not be asked yet, if it has just declined much the same evidence.
+
+        Otherwise each failure past the threshold would be another model call (or another
+        timeout, when the endpoint is down) for the same answer.
+        """
+        if any(e["authoritative"] for e in pending):
+            return None
+        now = datetime.now(timezone.utc)
+        last = self.store.last_decline(item.id, item.version, since=_iso(now, RETRY_DECLINED_S))
+        data = last["data"] if last else {}
+        if last is None or data.get("rewriter") != _rewriter_name(self.memory.rewriter) or "weight" not in data:
+            return None
+        if data.get("unreachable") and last["at"] < _iso(now, RETRY_UNREACHABLE_S):
+            return None
+        if evidence + 1e-9 >= 2 * data["weight"] or set(corrections) - set(data.get("corrections") or ()):
+            return None
+        return (f"the rewriter declined this evidence at {last['at'][:19]}; it is asked again after a new "
+                f"correction, at evidence {2 * data['weight']:.2f}, or in a while")
 
     def _reconsolidate(self, item_id: str) -> Decision:
         recalled = self._labile.get(item_id)
@@ -450,13 +497,12 @@ class Episode:
             self.memory._emit("conflict", episode_id=self.id, item_id=item_id, version=recalled.version,
                               data={"current_version": current.version, "reason": why})
             return Decision(Verdict.CONFLICT, why, item_id, recalled.version)
-        rows = self.store.errors(item_id, current.version, status="pending")
-        pending = eligible_evidence(rows, self.policy)
+        required = self.policy.required_evidence(current.confirmations)
+        pending = self._pending_evidence(item_id, current.version, required)
         evidence = sum(e["weight"] for e in pending)
         authoritative = any(e["authoritative"] for e in pending)
-        required = self.policy.required_evidence(current.confirmations)
         base = {"item_id": item_id, "version": current.version, "evidence": evidence, "required": required}
-        queued = next((e["resolved_ref"] for e in rows if e["resolved_ref"]), None)
+        queued = self.store.open_review(item_id, current.version)
         if queued:
             return Decision(Verdict.REVIEW, "existing proposal awaits review; later evidence is separate",
                             review_id=queued, **base)
@@ -471,8 +517,13 @@ class Episode:
                               data={"reason": why, "evidence": round(evidence, 4), "required": round(required, 4)})
             return Decision(Verdict.PENDING, why, **base)
         ids = tuple(e["id"] for e in pending)
-        if self._declined.get(item_id) == ids:
-            return Decision(Verdict.DECLINED, "rewriter already declined this evidence", **base)
+        shown = tuple(evidence_for_rewriter(e, self.policy) for e in pending)
+        corrections = sorted({_digest(e.correction) for e in shown if e.correction})
+        wait = self._recently_declined(current, pending, evidence, corrections)
+        if wait:
+            self.memory._emit("rewrite_deferred", episode_id=self.id, item_id=item_id, version=current.version,
+                              data={"reason": wait, "evidence": round(evidence, 4), "required": round(required, 4)})
+            return Decision(Verdict.DECLINED, wait, **base)
 
         editable: frozenset[str] | None = None
         if self.policy.edit_scope == "cited":
@@ -482,40 +533,39 @@ class Episode:
             editable = frozenset(cited) if cited else None
         request = RewriteRequest(
             item=current,
-            evidence=tuple(evidence_for_rewriter(e, self.policy) for e in pending[-REWRITER_EVIDENCE:]),
+            evidence=_for_prompt(shown),
             editable=editable,
             task=trusted_task(self.task, self.meta, self.policy),
             max_ops=self.policy.max_ops,
             max_clause_chars=self.policy.max_clause_chars,
         )
         rewriter = self.memory.rewriter
+        # Stored with a refusal, for _recently_declined.
+        asked = {"evidence": list(ids), "weight": evidence, "corrections": corrections,
+                 "rewriter": _rewriter_name(rewriter)}
         try:
             proposal = rewriter.propose(request)
         except Exception as e:  # never let a rewriter crash the agent
             log.warning("relock rewriter %s raised on item %s v%d (episode %s); the item is unchanged",
-                        getattr(rewriter, "name", type(rewriter).__name__), item_id, current.version, self.id,
-                        exc_info=True)
-            self._declined[item_id] = ids
+                        _rewriter_name(rewriter), item_id, current.version, self.id, exc_info=True)
             self._drop_authoritative(pending, f"the rewriter raised {type(e).__name__}")
             self.memory._emit("rewriter_error", episode_id=self.id, item_id=item_id, version=current.version,
-                              data={"error": f"{type(e).__name__}: {e}"})
+                              data={"error": f"{type(e).__name__}: {e}", "unreachable": True, **asked})
             return Decision(Verdict.DECLINED, f"rewriter raised {type(e).__name__}: {e}", **base)
         if proposal is None or not proposal.ops:
-            self._declined[item_id] = ids
             failure = getattr(rewriter, "last_error", None)
             why = f"rewriter proposed no change ({failure})" if failure else "rewriter proposed no change"
             self._drop_authoritative(pending, why)
             self.memory._emit("declined", episode_id=self.id, item_id=item_id, version=current.version,
-                              data={"evidence": list(ids), "reason": why})
+                              data={"reason": why, "unreachable": str(failure).startswith(LLM_CALL_FAILED), **asked})
             return Decision(Verdict.DECLINED, why, **base)
         try:
             validate(current.clauses, proposal.ops, editable=set(editable) if editable is not None else None,
                      max_ops=self.policy.max_ops, max_clause_chars=self.policy.max_clause_chars)
         except DeltaError as e:
-            self._declined[item_id] = ids
             self._drop_authoritative(pending, f"the rewriter's edit was invalid: {e}")
             self.memory._emit("invalid_edit", episode_id=self.id, item_id=item_id, version=current.version,
-                              data={"error": str(e), "ops": [o.to_dict() for o in proposal.ops]})
+                              data={"error": str(e), "ops": [o.to_dict() for o in proposal.ops], **asked})
             return Decision(Verdict.INVALID_EDIT, str(e), **base)
 
         new_clauses, seq = apply(current.clauses, proposal.ops, current.clause_seq)
@@ -697,6 +747,29 @@ class Episode:
             self.memory._unregister(self)
         self.memory._emit("relock", episode_id=self.id, data=self.summary)
         return self.summary
+
+
+def _rewriter_name(rewriter: Any) -> str:
+    return str(getattr(rewriter, "name", None) or type(rewriter).__name__)
+
+
+def _for_prompt(shown: tuple[Evidence, ...]) -> tuple[Evidence, ...]:
+    """The evidence a rewriter sees: the most recent, but never at the cost of an authoritative
+    correction, which would otherwise be consumed without anyone having read it."""
+    if len(shown) <= REWRITER_EVIDENCE:
+        return shown
+    first = [i for i, e in enumerate(shown) if e.authoritative][-REWRITER_EVIDENCE:]
+    rest = [i for i, e in enumerate(shown) if not e.authoritative]
+    room = REWRITER_EVIDENCE - len(first)
+    return tuple(shown[i] for i in sorted(first + (rest[-room:] if room else [])))
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _iso(at: datetime, seconds_before: float) -> str:
+    return (at - timedelta(seconds=seconds_before)).isoformat(timespec="microseconds")
 
 
 AGENT_TEXT_WITHHELD = "(prediction stated by the agent; withheld because agent text is untrusted)"

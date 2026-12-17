@@ -114,3 +114,150 @@ def test_filters_follow_content_changes(mem):
         mem.add("B", ["beta"], key="b", tags=["x"])
         assert {h.item.key for h in ep.recall("beta", tags=["x"])} == {"a", "b"}
         assert not ep.recall("beta", tags=["y"])
+
+
+# ---------------------------------------------------------------------- evidence
+def _failing(mem, correction=None):
+    """Fail the ``t`` tool once in an episode of its own and return the decision."""
+    with mem.episode("task") as ep:
+        ep.use("t")
+        signal = rl.Signal.tool_error("bad input", error_class="programmatic", correction=correction)
+        return ep.tool_result("t", signal=signal)[0].decision
+
+
+def _counting(reply, calls):
+    def propose(request):
+        calls.append([e.correction for e in request.evidence])
+        return reply(request) if callable(reply) else reply
+    return rl.CallableRewriter(propose)
+
+
+def test_a_rewriter_that_declines_is_not_asked_after_every_failure(store):
+    calls = []
+    m = rl.Memory(store, rewriter=_counting(None, calls))
+    m.add("T", ["do x"], key="t", tools=["t"])
+    verdicts = [_failing(m).verdict for _ in range(40)]
+    assert len(calls) == 5  # at evidence 2, 4, 8, 16 and 32
+    assert verdicts.count(rl.Verdict.DECLINED) == 39
+    # The wait is in the ledger, so another process doesn't ask either.
+    again = rl.Memory(store, rewriter=_counting(None, calls))
+    assert "asked again" in _failing(again).reason
+    assert len(calls) == 5
+
+
+def test_a_new_correction_or_version_or_rewriter_is_not_held_back(store):
+    calls = []
+    m = rl.Memory(store, rewriter=_counting(None, calls))
+    item = m.add("T", ["do x"], key="t", tools=["t"])
+    for _ in range(3):
+        _failing(m)
+    assert len(calls) == 1
+    _failing(m, correction="Do y.")
+    assert len(calls) == 2
+    with m.episode() as ep:  # an authenticated correction always goes to the rewriter
+        ep.use("t")
+        ep.correct("t", "Do z.", authenticated=True)
+    assert len(calls) == 3
+    m.edit(item.id, [{"op": "replace", "id": "c1", "text": "do w"}])
+    for _ in range(2):
+        _failing(m)
+    assert len(calls) == 4
+    assert _failing(rl.Memory(store), correction="Do y.").verdict is rl.Verdict.REWRITTEN
+
+
+def test_an_unreachable_rewriter_is_retried_after_a_minute(store, monkeypatch):
+    def down(prompt):
+        calls.append(prompt)
+        raise ConnectionError("refused")
+    calls = []
+    m = rl.Memory(store, rewriter=rl.LLMRewriter(down, fallback=None))
+    m.add("T", ["do x"], key="t", tools=["t"])
+    for _ in range(3):
+        _failing(m)
+    assert len(calls) == 1
+    monkeypatch.setattr("relock_memory.episode.RETRY_UNREACHABLE_S", -1.0)
+    _failing(m)
+    assert len(calls) == 2
+
+
+def test_a_long_backlog_is_not_read_again_for_every_outcome(mem, monkeypatch):
+    mem.add("T", ["do x"], key="t", tools=["t"])
+    for _ in range(130):
+        _failing(mem)
+    read = []
+    real = type(mem.store)._errors_from
+    monkeypatch.setattr(type(mem.store), "_errors_from",
+                        lambda self, cur: (lambda rows: (read.append(len(rows)), rows)[1])(real(self, cur)))
+    _failing(mem)
+    assert 0 < sum(read) <= 100
+    monkeypatch.undo()
+    # The first failure that says what is right still repairs the item; the old backlog is retired.
+    assert _failing(mem, correction="Do y.").verdict is rl.Verdict.REWRITTEN
+    assert mem.stats()["errors_pending"] == 0
+
+
+def test_an_old_authenticated_correction_is_found_behind_a_backlog(store):
+    m = rl.Memory(store, policy=rl.WritePolicy(rewrite_on="close", max_rewrites_per_item_per_episode=0))
+    m.add("T", ["do x"], key="t", tools=["t"])
+    with m.episode() as ep:
+        ep.use("t")
+        ep.correct("t", "Do exactly this.", authenticated=True)
+    for _ in range(60):
+        _failing(m, correction="Do something else.")
+    _failing(rl.Memory(store), correction="Do something else.")
+    assert m.get("t").text == "do x\nDo exactly this."
+
+
+def test_evidence_another_policy_ignores_does_not_hide_what_counts(store):
+    """A page full of errors this policy doesn't admit must not end the search."""
+    m = rl.Memory(store)
+    m.add("T", ["do x"], key="t", tools=["t"])
+    strict = rl.Memory(store, policy=rl.WritePolicy.strict().with_(min_evidence=2.0, inertia=0.0))
+
+    def check(memory):
+        with memory.episode() as ep:
+            ep.use("t")
+            return ep.check("t", False, "wrong total").decision
+    check(strict)
+    for _ in range(60):
+        _failing(m)
+    decision = check(strict)
+    assert decision.evidence == 2.0
+
+
+def test_an_open_review_is_found_behind_a_backlog(store):
+    m = rl.Memory(store, policy=rl.WritePolicy(require_review=True))
+    m.add("T", ["do x"], key="t", tools=["t"])
+    _failing(m, correction="Do y.")
+    review = _failing(m, correction="Do y.")
+    assert review.verdict is rl.Verdict.REVIEW
+    for _ in range(60):
+        last = _failing(m, correction="Do z.")
+    assert last.review_id == review.review_id
+
+
+def test_rewriter_errors_are_not_shared_between_threads():
+    import threading
+
+    r = rl.LLMRewriter(lambda p: "{}")
+    r.last_error = "mine"
+    seen = []
+    t = threading.Thread(target=lambda: seen.append(r.last_error))
+    t.start()
+    t.join()
+    assert seen == [None] and r.last_error == "mine"
+
+
+def test_indexes_reach_a_current_database_without_a_schema_change(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    rl.Memory(path).close()
+    db = sqlite3.connect(path)
+    db.executescript("DROP INDEX relock_errors_recent; DELETE FROM relock_meta WHERE k = 'indexes';"
+                     "CREATE INDEX relock_errors_item ON relock_errors (item_id, version, status);")
+    rl.Memory(path).close()
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    assert "relock_errors_recent" in names and "relock_errors_item" not in names
+    assert db.execute("SELECT v FROM relock_meta WHERE k = 'schema_version'").fetchone() == ("2",)
+    db.close()
