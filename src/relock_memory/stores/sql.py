@@ -175,6 +175,9 @@ _VERSION_COLS = (
     "evidence, author, created_at"
 )
 
+_INSERT_EVENT = ("INSERT INTO relock_events (id, at, type, episode_id, item_id, version, data) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?)")
+
 
 def _chunks(seq: Sequence[str], n: int) -> Iterator[list[str]]:
     for i in range(0, len(seq), n):
@@ -239,8 +242,9 @@ class SQLStore:
             self._lock.release()
             raise
 
-    def _acquire_read(self) -> Any:
-        """A connection for a read-only transaction (dialect hook); the shared one by default."""
+    def _acquire_read(self, long: bool) -> Any:
+        """A connection for a read-only transaction (dialect hook); the shared one by default.
+        ``long``: it may read much of a table, so it must not keep writers waiting."""
         return self._acquire()
 
     def _after_fork(self) -> None:
@@ -293,9 +297,9 @@ class SQLStore:
         return sql if self.placeholder == "?" else sql.replace("?", self.placeholder)
 
     @contextmanager
-    def _tx(self, write: bool = True) -> Iterator[Any]:
+    def _tx(self, write: bool = True, *, long: bool = False) -> Iterator[Any]:
         """One transaction on one connection. Store methods never nest transactions."""
-        conn = self._acquire() if write else self._acquire_read()
+        conn = self._acquire() if write else self._acquire_read(long)
         broken = False
         cur = None
         try:
@@ -550,7 +554,7 @@ class SQLStore:
     def active(self, include_archived: bool = False) -> list[Item]:
         where = "v.status = 'active'" + ("" if include_archived else " AND i.archived = ?")
         params: tuple[Any, ...] = () if include_archived else (False,)
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             self._exec(cur, self._select_versions(where) + " ORDER BY v.item_id", params)
             return [self._item_from(r) for r in self._rows(cur)]
 
@@ -585,7 +589,7 @@ class SQLStore:
             return items
 
     def history(self, ref: str) -> list[Item]:
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             item_id = self._resolve(cur, ref)
             self._exec(cur, self._select_versions("v.item_id = ?") + " ORDER BY v.version", (item_id,))
             return [self._item_from(r) for r in self._rows(cur)]
@@ -809,7 +813,7 @@ class SQLStore:
         if status is not None:
             where.append("status = ?")
             params.append(status)
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             self._exec(cur, f"SELECT * FROM relock_errors WHERE {' AND '.join(where)} ORDER BY created_at, id", params)
             return self._errors_from(cur)
 
@@ -836,10 +840,10 @@ class SQLStore:
             where += " AND (created_at < ? OR (created_at = ? AND id < ?))"
             params += [before["created_at"], before["created_at"], before["id"]]
         with self._tx(write=False) as cur:
-            # The inner query sorts only ids, so a long backlog never has its payloads read.
-            self._exec(cur, f"SELECT * FROM relock_errors WHERE id IN (SELECT id FROM relock_errors WHERE {where} "
-                            "ORDER BY created_at DESC, id DESC LIMIT ?) ORDER BY created_at DESC, id DESC",
-                       (*params, int(limit)))
+            # relock_errors_recent yields this order, so a long backlog is neither sorted nor read.
+            # The limit is written out: SQLite plans a query with a bound one again on every call.
+            self._exec(cur, f"SELECT * FROM relock_errors WHERE {where} ORDER BY created_at DESC, id DESC "
+                            f"LIMIT {int(limit)}", params)
             return self._errors_from(cur)
 
     def authoritative_pending(self, item_id: str, version: int) -> list[dict[str, Any]]:
@@ -913,13 +917,14 @@ class SQLStore:
                 "item_id": item_id, "version": version, "data": data or {}}
 
     def _insert_event(self, cur: Any, ev: dict[str, Any]) -> None:
-        self._insert_events(cur, [ev])
+        self._exec(cur, _INSERT_EVENT, self._event_params(ev))
+
+    @staticmethod
+    def _event_params(ev: dict[str, Any]) -> tuple[Any, ...]:
+        return (ev["id"], ev["at"], ev["type"], ev["episode_id"], ev["item_id"], ev["version"], dumps(ev["data"]))
 
     def _insert_events(self, cur: Any, events: Sequence[dict[str, Any]]) -> None:
-        self._exec_many(cur, "INSERT INTO relock_events (id, at, type, episode_id, item_id, version, data) "
-                             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        [(ev["id"], ev["at"], ev["type"], ev["episode_id"], ev["item_id"], ev["version"],
-                          dumps(ev["data"])) for ev in events])
+        self._exec_many(cur, _INSERT_EVENT, [self._event_params(ev) for ev in events])
 
     def add_event(self, type_: str, **kw: Any) -> dict[str, Any]:
         ev = self.make_event(type_, **kw)
@@ -960,7 +965,7 @@ class SQLStore:
 
     def reviews(self, review_id: str | None = None) -> list[dict[str, Any]]:
         where = "AND e.id = ?" if review_id is not None else ""
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             self._exec(cur, "SELECT e.*, i.archived, (SELECT COUNT(*) FROM relock_errors w "
                             "WHERE w.item_id = e.item_id AND w.version = e.version AND w.status = 'pending' "
                             "AND w.resolved_ref IS NULL) AS waiting_errors "
@@ -995,7 +1000,7 @@ class SQLStore:
             where.append("type = ?")
             params.append(type_)
         clause = f"WHERE {' AND '.join(where)}" if where else ""
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             self._exec(cur, f"SELECT * FROM relock_events {clause} ORDER BY at DESC, id DESC LIMIT ?",
                        (*params, int(limit)))
             rows = self._rows(cur)
@@ -1031,7 +1036,7 @@ class SQLStore:
             "errors_blocked": "SELECT COUNT(*) FROM relock_errors WHERE status = 'blocked'",
             "errors_consumed": "SELECT COUNT(*) FROM relock_errors WHERE status = 'consumed'",
         }
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             for name, q in queries.items():
                 self._exec(cur, q, (False,) if "archived" in q else ())
                 out[name] = int(cur.fetchone()[0])
@@ -1059,7 +1064,7 @@ class SQLStore:
         counts = dict.fromkeys(("episodes_abandoned", "episodes", "expectations", "errors", "retrievals", "events",
                                 "expectations_trimmed", "events_trimmed"), 0)
 
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             self._exec(cur, f"SELECT e.id FROM relock_episodes e WHERE {self._STALE_OPEN}", (cutoff, cutoff))
             abandoned = [r[0] for r in cur.fetchall() if r[0] not in exclude]
         counts["episodes_abandoned"] = len(abandoned)
@@ -1147,7 +1152,7 @@ class SQLStore:
             "events_trimmed": (f"SELECT COUNT(*) FROM relock_events WHERE type IN ({', '.join('?' * len(routine))}) "
                                f"AND episode_id IN ({kept})", (*routine, *params)),
         }
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             for name, (q, qp) in queries.items():
                 self._exec(cur, q, qp)
                 counts[name] = int(cur.fetchone()[0])
@@ -1157,7 +1162,7 @@ class SQLStore:
     def rewrite_counts(self, item_id: str | None = None) -> list[dict[str, Any]]:
         """One snapshot of live rewrites and their parent counters. Avoid loading prompts or errors."""
         where = "AND i.id = ?" if item_id else ""
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             self._exec(cur, "SELECT i.id AS item_id, i.key, v.version, v.parent_version, v.created_at, "
                             "p.confirmations AS before_ok, p.failures AS before_fail, "
                             "v.confirmations AS after_ok, v.failures AS after_fail "
@@ -1170,7 +1175,7 @@ class SQLStore:
 
     def iter_rewrites(self) -> list[dict[str, Any]]:
         """Every reconsolidation with its parent version and evidence (for distillation datasets)."""
-        with self._tx(write=False) as cur:
+        with self._tx(write=False, long=True) as cur:
             self._exec(cur, self._select_versions("v.change_kind = 'reconsolidate'") + " ORDER BY v.created_at")
             rows = [self._item_from(r) for r in self._rows(cur)]
         return [{"item": r} for r in rows]

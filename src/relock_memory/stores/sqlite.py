@@ -58,9 +58,16 @@ class SQLiteStore(SQLStore):
     # recall would wait for every write in this process, including one that is itself waiting up
     # to ``timeout`` for another process's lock. In-memory databases exist on one connection only,
     # and what a URI's options allow isn't ours to assume, so those keep sharing it.
-    def _acquire_read(self) -> Any:
-        if not self._wal:
-            return self._acquire()
+    # A short read still takes the shared connection when nobody is using it: its page cache is
+    # warm, while any write makes the other connections read their pages again.
+    def _acquire_read(self, long: bool) -> Any:
+        if not self._wal or (not long and self._conn is not None and self._lock.acquire(blocking=False)):
+            if not self._wal:
+                return self._acquire()
+            try:
+                return self._acquire()  # reentrant: it now holds the lock twice
+            finally:
+                self._lock.release()
         with self._readers_lock:
             generation = self._generation
             conn = self._readers.pop() if self._readers else None
