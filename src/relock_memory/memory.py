@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import contextvars
 import datetime as _dt
 import functools
@@ -19,7 +20,7 @@ from .delta import Op, apply, parse_ops, validate
 from .delta import diff as clause_diff
 from .episode import Episode, eligible_evidence
 from .policy import WritePolicy
-from .retrieval import EmbedFn, Retriever, default_retriever, rank_items
+from .retrieval import EmbedFn, Retriever, Snapshot, default_retriever, rank_items
 from .rewriters import HintRewriter, Rewriter
 from .signals import is_control_flow
 from .stores import SQLStore, open_store
@@ -129,6 +130,19 @@ def _log_event(ev: dict[str, Any]) -> None:
     log.log(level, " ".join(parts), extra={"relock_event": record})
 
 
+def _apply_changes(old: Snapshot, changes: dict[str, Item | None]) -> Snapshot:
+    """``old`` with ``changes`` applied, still ordered by id, without sorting everything again."""
+    if len(changes) > 1000:
+        merged = {i.id: i for i in old} | changes
+        return Snapshot.of(sorted((i for i in merged.values() if i is not None), key=lambda i: i.id), old, changes)
+    items = list(old)
+    for item_id, item in changes.items():
+        at = bisect.bisect_left(items, item_id, key=lambda i: i.id)
+        found = at < len(items) and items[at].id == item_id
+        items[at:at + found] = [] if item is None else [item]
+    return Snapshot.of(items, old, changes)
+
+
 class Memory:
     """Prediction-error-gated, in-place agent memory.
 
@@ -178,8 +192,9 @@ class Memory:
         self._bind_warned: set[tuple[str, str]] = set()
         self._wrappers: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()  # functions wrap() returned
         self._hook_failures = 0
-        self._snapshot: tuple[int, tuple[Item, ...]] | None = None  # (revision, active items by id)
-        self._cache_items: dict[str, Item] = {}
+        self._snapshot: tuple[int, Snapshot] | None = None  # (revision, active items by id)
+        self._cache_versions: dict[str, int] = {}  # item id -> version in the snapshot
+        self._filtered: tuple[Snapshot, dict[Any, frozenset[str]]] | None = None  # see _candidates
         self._cache_since = ""
         self._cache_lock = threading.Lock()
 
@@ -217,7 +232,7 @@ class Memory:
                                 "still in the ledger. Further failures are logged every 1000th.", ev["type"], n,
                                 exc_info=True)
 
-    def _active_items(self) -> tuple[Item, ...]:
+    def _active_items(self) -> Snapshot:
         """Active, unarchived items, cached until any process changes memory content.
 
         The store's revision counter moves on content changes only (create, rewrite, edit,
@@ -234,15 +249,19 @@ class Memory:
                 return snap[1]
             started = _dt.datetime.now(_dt.timezone.utc)
             if snap is None:
-                self._cache_items = {i.id: i for i in self.store.active()}
+                items = Snapshot.of(sorted(self.store.active(), key=lambda i: i.id))
+                self._cache_versions = {i.id: i.version for i in items}
             else:
                 # Only items changed since the cached revision (or recently, for older writers).
-                for item in self.store.changed_since(snap[0], self._cache_since):
-                    if item.archived or item.status != "active":
-                        self._cache_items.pop(item.id, None)
-                    else:
-                        self._cache_items[item.id] = item
-            items = tuple(sorted(self._cache_items.values(), key=lambda i: i.id))
+                versions = self._cache_versions
+                changes: dict[str, Item | None] = {}
+                for item in self.store.changed_since(snap[0], self._cache_since, versions):
+                    if not item.archived and item.status == "active":
+                        changes[item.id] = item
+                        versions[item.id] = item.version
+                    elif versions.pop(item.id, None) is not None:
+                        changes[item.id] = None
+                items = _apply_changes(snap[1], changes)
             self._snapshot = (rev, items)
             self._cache_since = (started - _dt.timedelta(seconds=_CHANGE_WINDOW_S)).isoformat(timespec="microseconds")
             return items
@@ -258,15 +277,26 @@ class Memory:
         items = self._active_items()
         candidates = None
         if kinds or tags:
-            wanted_kinds, wanted_tags = set(_names(kinds, "kinds")), set(_names(tags, "tags"))
-            candidates = {i.id for i in items
-                          if (not wanted_kinds or i.kind in wanted_kinds) and (not wanted_tags or wanted_tags & set(i.tags))}
+            candidates = self._candidates(items, frozenset(_names(kinds, "kinds")), frozenset(_names(tags, "tags")))
         ranked = rank_items(self.retriever, query, items, k, candidates)
         if not ranked:
             return []
         # The cached items may carry old confidence counters; refresh just the hits.
         items = self._refresh_counters([item for item, _ in ranked])
         return [Hit(item, float(ranked[rank][1]), rank) for rank, item in enumerate(items)]
+
+    def _candidates(self, items: Snapshot, kinds: frozenset[str], tags: frozenset[str]) -> frozenset[str]:
+        """Ids of the items a filter allows, remembered until memory content changes."""
+        cached = self._filtered
+        if cached is None or cached[0] is not items:
+            cached = self._filtered = (items, {})
+        found = cached[1].get((kinds, tags))
+        if found is None:
+            found = frozenset(i.id for i in items if (not kinds or i.kind in kinds)
+                              and (not tags or not tags.isdisjoint(i.tags)))
+            if len(cached[1]) < 64:  # a caller that filters by a different tag every time
+                cached[1][(kinds, tags)] = found
+        return found
 
     def _refresh_counters(self, items: Sequence[Item]) -> list[Item]:
         fresh = self.store.counters([(item.id, item.version) for item in items])

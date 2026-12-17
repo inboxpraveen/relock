@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from sys import intern
 from typing import Any
 
 from .._util import clean_text, dumps, loads, new_id, now, ts
@@ -364,25 +365,26 @@ class SQLStore:
             id=row["item_id"],
             version=int(row["version"]),
             title=row["title"],
-            clauses=tuple(Clause(c["id"], c["text"]) for c in loads(row["clauses"])),
+            # A process may hold many thousands of items: values that repeat share one string.
+            clauses=tuple(Clause(intern(c["id"]), c["text"]) for c in loads(row["clauses"])),
             key=row.get("key"),
-            kind=row["kind"],
-            tags=tuple(loads(row["tags"])),
-            tools=tuple(loads(row["tools"])),
+            kind=intern(row["kind"]),
+            tags=tuple(map(intern, loads(row["tags"]))),
+            tools=tuple(map(intern, loads(row["tools"]))),
             meta=loads(row["meta"]) or {},
-            status=row["status"],
+            status=intern(row["status"]),
             alpha=float(row["alpha"]),
             beta=float(row["beta"]),
             confirmations=int(row["confirmations"]),
             failures=int(row["failures"]),
             parent_version=row["parent_version"],
             superseded_by=row["superseded_by"],
-            change_kind=row["change_kind"],
+            change_kind=intern(row["change_kind"]),
             delta=loads(row["delta"]),
             reason=row["reason"],
             episode_id=row["episode_id"],
             evidence=tuple(loads(row["evidence"]) or ()),
-            author=row["author"],
+            author=intern(row["author"]) if row["author"] else row["author"],
             clause_seq=int(row["clause_seq"]),
             created_at=ts(row["created_at"]) or "",
             archived=bool(row.get("archived", False)),
@@ -448,16 +450,35 @@ class SQLStore:
             self._exec(cur, self._select_versions(where) + " ORDER BY v.item_id", params)
             return [self._item_from(r) for r in self._rows(cur)]
 
-    def changed_since(self, revision: int, updated_since: str) -> list[Item]:
+    def changed_since(self, revision: int, updated_since: str,
+                      known: Mapping[str, int] | None = None) -> list[Item]:
         """Current versions of items changed after ``revision`` (or updated since ``updated_since``).
 
-        The time clause also catches writers from relock < 0.3, which don't stamp revisions.
         Archived items are included (``archived=True``) so caches can drop them.
+
+        Writers from relock < 0.3 advance the revision without stamping it on the item, so their
+        changes are found by time. That search runs only when a revision has no item stamped
+        with it. ``known`` maps the caller's unarchived items to their versions: items found by
+        time alone are read in full only if they differ from it.
         """
+        known = known or {}
         with self._tx(write=False) as cur:
-            self._exec(cur, self._select_versions("v.version = i.current_version AND (i.rev > ? OR i.updated_at >= ?)"),
-                       (revision, updated_since))
-            return [self._item_from(r) for r in self._rows(cur)]
+            self._exec(cur, "SELECT v FROM relock_meta WHERE k = 'revision'")
+            latest = int(cur.fetchone()[0])
+            self._exec(cur, "SELECT COUNT(DISTINCT rev) FROM relock_items WHERE rev > ?", (revision,))
+            if int(cur.fetchone()[0]) == latest - revision:
+                self._exec(cur, "SELECT id, current_version, archived, rev FROM relock_items WHERE rev > ?", (revision,))
+            else:
+                self._exec(cur, "SELECT id, current_version, archived, rev FROM relock_items "
+                                "WHERE rev > ? OR updated_at >= ?", (revision, updated_since))
+            ids = [r[0] for r in cur.fetchall()
+                   if int(r[3]) > revision or known.get(r[0]) != (None if r[2] else int(r[1]))]
+            items = []
+            for chunk in _chunks(ids, 500):
+                self._exec(cur, self._select_versions("v.version = i.current_version AND i.id IN "
+                                                      f"({', '.join('?' * len(chunk))})"), chunk)
+                items.extend(self._item_from(r) for r in self._rows(cur))
+            return items
 
     def history(self, ref: str) -> list[Item]:
         item_id = self.resolve(ref)

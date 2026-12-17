@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import heapq
 import math
+import sys
 import threading
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 from ._util import tokenize
@@ -32,22 +33,56 @@ class Retriever(Protocol):
     def rank(self, query: str, items: Sequence[Item], k: int) -> list[tuple[Item, float]]: ...
 
 
+class Snapshot(tuple[Item, ...]):
+    """The active items, ordered by id, and how they differ from the ``previous`` snapshot.
+
+    An index that last saw ``previous`` applies ``changes`` (id -> new item, or ``None`` when it
+    left the set) instead of comparing every item. To other retrievers it is a plain tuple.
+    """
+
+    token: object
+    previous: object = None
+    """The previous snapshot's ``token`` (not the snapshot: that would keep every old one alive)."""
+    changes: Mapping[str, Item | None]
+
+    @classmethod
+    def of(cls, items: Iterable[Item], previous: Snapshot | None = None,
+           changes: Mapping[str, Item | None] | None = None) -> Snapshot:
+        snap = cls(items)
+        snap.token = object()
+        snap.previous = previous.token if previous is not None else None
+        snap.changes = changes or {}
+        return snap
+
+
 class BM25Retriever:
     """Okapi BM25 over title, key, tags, tools and clause text.
 
-    The index is inverted (only items sharing a query term are scored) and updated
-    incrementally: each new item version is tokenised once, and items that left the
-    set are removed, so a rewrite does not rebuild the index. Thread-safe.
+    The index is inverted and updated incrementally: each new item version is tokenised once,
+    and items that left the set are removed, so a rewrite does not rebuild the index.
+
+    Queries read the rarest terms first. Once the terms left to read can't lift a new item into
+    the top ``k``, only the items still in the running are scored on them, so a word that
+    occurs everywhere costs little. The result is the same as scoring every item. A very long
+    query is ranked on its ``max_query_terms`` most informative distinct words. Thread-safe.
     """
 
     supports_candidates = True
 
-    def __init__(self, k1: float = 1.4, b: float = 0.75, title_boost: int = 2) -> None:
+    def __init__(self, k1: float = 1.4, b: float = 0.75, title_boost: int = 2, *,
+                 max_query_terms: int = 64) -> None:
+        if max_query_terms < 1:
+            raise ValueError("max_query_terms must be at least 1")
         self.k1, self.b, self.title_boost = k1, b, title_boost
+        self.max_query_terms = max_query_terms
         self._lock = threading.Lock()
-        self._docs: dict[str, tuple[Item, int]] = {}  # item id -> (item, document length)
+        self._docs: dict[str, Item] = {}
+        self._lengths: dict[str, int] = {}  # item id -> document length in tokens
         self._terms: dict[str, tuple[str, ...]] = {}  # item id -> its distinct terms (to remove it)
         self._postings: dict[str, dict[str, int]] = {}  # term -> {item id: term frequency}
+        # Bounds for pruning. Removing items leaves them loose, which is safe: never too tight.
+        self._max_tf: dict[str, int] = {}
+        self._min_length = 0
         self._total = 0
         self._synced: Sequence[Item] | None = None
 
@@ -59,62 +94,133 @@ class BM25Retriever:
     def _add(self, item: Item) -> None:
         tf = Counter(self._doc_tokens(item))
         length = sum(tf.values())
-        self._docs[item.id] = (item, length)
-        self._terms[item.id] = tuple(tf)
+        item_id = item.id
+        self._min_length = min(self._min_length, length) if self._docs else length
+        self._docs[item_id] = item
+        self._lengths[item_id] = length
         self._total += length
+        terms = []
         for term, f in tf.items():
-            self._postings.setdefault(term, {})[item.id] = f
+            # One copy of each word for the whole index, not one per item that uses it.
+            term = sys.intern(term)
+            terms.append(term)
+            self._postings.setdefault(term, {})[item_id] = f
+            if f > self._max_tf.get(term, 0):
+                self._max_tf[term] = f
+        self._terms[item_id] = tuple(terms)
 
     def _remove(self, item_id: str) -> None:
-        _item, length = self._docs.pop(item_id)
-        self._total -= length
+        del self._docs[item_id]
+        self._total -= self._lengths.pop(item_id)
         for term in self._terms.pop(item_id):
             posting = self._postings[term]
             del posting[item_id]
             if not posting:
-                del self._postings[term]
+                del self._postings[term], self._max_tf[term]
+
+    def _put(self, item: Item) -> None:
+        known = self._docs.get(item.id)
+        if known is not None and known.version == item.version:
+            self._docs[item.id] = item  # same version, same text; keep the caller's copy
+            return
+        if known is not None:
+            self._remove(item.id)
+        self._add(item)
 
     def _sync(self, items: Sequence[Item]) -> None:
         # A tuple can't change, so the same tuple object means the same set (Memory passes its
         # cached tuple). Any other sequence is compared item by item.
         if isinstance(items, tuple) and items is self._synced:
             return
-        current = {i.id: i for i in items}
-        for item_id in [i for i, (it, _) in self._docs.items()
-                        if i not in current or current[i].version != it.version]:
-            self._remove(item_id)
-        for item_id, item in current.items():
-            doc = self._docs.get(item_id)
-            if doc is None:
-                self._add(item)
-            elif doc[0] is not item:  # same version (same text); keep the caller's copy
-                self._docs[item_id] = (item, doc[1])
+        if (isinstance(items, Snapshot) and isinstance(self._synced, Snapshot)
+                and items.previous is self._synced.token):
+            for item_id, item in items.changes.items():
+                if item is not None:
+                    self._put(item)
+                elif item_id in self._docs:
+                    self._remove(item_id)
+        else:
+            current = {i.id for i in items}
+            for item_id in [i for i in self._docs if i not in current]:
+                self._remove(item_id)
+            for item in items:
+                if self._docs.get(item.id) is not item:
+                    self._put(item)
         self._synced = items if isinstance(items, tuple) else None
+
+    def _query_terms(self, counts: Counter[str], n: int) -> list[tuple[float, str, dict[str, int]]]:
+        """``(weight, term, posting)`` of the query terms some item has, in query order."""
+        found = []
+        for term, qf in counts.items():
+            posting = self._postings.get(term)
+            if posting:
+                df = len(posting)
+                found.append((qf * math.log(1 + (n - df + 0.5) / (df + 0.5)) * (self.k1 + 1), term, posting))
+        if len(found) > self.max_query_terms:
+            keep = {t for _, t, _ in heapq.nsmallest(self.max_query_terms, found, key=lambda x: (-x[0], x[1]))}
+            found = [x for x in found if x[1] in keep]
+        return found
 
     def rank(self, query: str, items: Sequence[Item], k: int, *,
              candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
-        if not items:
+        if not items or k < 1:
             return []
+        counts = Counter(tokenize(query))  # outside the lock: the query can be long
+        if candidates is not None and not isinstance(candidates, (set, frozenset, dict)):
+            candidates = set(candidates)
         with self._lock:
             self._sync(items)
             n = len(self._docs)
             avg = (self._total / n) if n and self._total else 1.0
-            k1, b = self.k1, self.b
+            fixed, per_token = self.k1 * (1 - self.b), self.k1 * self.b / avg  # length normalisation
+            terms = self._query_terms(counts, n)
+            lengths = self._lengths
+            norm_min = fixed + per_token * self._min_length
+            # The most each term can add to any item's score.
+            plan = sorted(((w * self._max_tf[t] / (self._max_tf[t] + norm_min), w, posting)
+                           for w, t, posting in terms), key=lambda x: -x[0])
+            left = sum(x[0] for x in plan)
+            done = 0.0
             scores: dict[str, float] = {}
-            for term in tokenize(query):
-                posting = self._postings.get(term)
-                if not posting:
-                    continue
-                df = len(posting)
-                idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
-                for item_id, f in posting.items():
-                    if candidates is not None and item_id not in candidates:
-                        continue
-                    length = self._docs[item_id][1]
-                    scores[item_id] = scores.get(item_id, 0.0) + idf * f * (k1 + 1) / (
-                        f + k1 * (1 - b + b * length / avg))
-            top = heapq.nsmallest(max(k, 0), scores.items(), key=lambda x: (-x[1], x[0]))
-            return [(self._docs[item_id][0], s) for item_id, s in top]
+            closed = False  # True once no item outside ``scores`` can reach the top k
+            for bound, w, posting in plan:
+                if closed:
+                    for item_id in scores:
+                        f = posting.get(item_id)
+                        if f:
+                            scores[item_id] += w * f / (f + fixed + per_token * lengths[item_id])
+                elif candidates is not None and len(candidates) < len(posting):
+                    for item_id in candidates:
+                        f = posting.get(item_id)
+                        if f:
+                            scores[item_id] = scores.get(item_id, 0.0) + w * f / (
+                                f + fixed + per_token * lengths[item_id])
+                else:
+                    get = scores.get
+                    for item_id, f in posting.items():
+                        if candidates is None or item_id in candidates:
+                            scores[item_id] = get(item_id, 0.0) + w * f / (f + fixed + per_token * lengths[item_id])
+                left -= bound
+                done += bound
+                # ``done`` caps every score so far: skip looking for the k-th best when it can't help.
+                if len(scores) > 4 * k and left < done:
+                    floor = heapq.nlargest(k, scores.values())[-1] - 1e-9 * (done + left)
+                    if left < floor:
+                        closed = True
+                        scores = {i: s for i, s in scores.items() if s + left >= floor}
+            # Score the finalists again, adding terms in query order: rounding, and so ties, then
+            # don't depend on the order the terms were read in.
+            final = []
+            for item_id in scores:
+                norm = fixed + per_token * lengths[item_id]
+                score = 0.0
+                for w, _term, posting in terms:
+                    f = posting.get(item_id)
+                    if f:
+                        score += w * f / (f + norm)
+                final.append((item_id, score))
+            top = heapq.nsmallest(k, final, key=lambda x: (-x[1], x[0]))
+            return [(self._docs[item_id], s) for item_id, s in top]
 
 
 class EmbeddingRetriever:

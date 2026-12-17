@@ -108,7 +108,8 @@ def loads(value: Any) -> Any:
     if isinstance(value, (bytes, bytearray)):
         value = value.decode()
     if isinstance(value, str):
-        return json.loads(value)
+        # Most rows have empty tags, meta and evidence; these are half the JSON a load parses.
+        return [] if value == "[]" else {} if value == "{}" else json.loads(value)
     return value
 
 

@@ -39,7 +39,7 @@ class StoreError(RelockError):
     """
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)  # one per clause in memory: without slots each also carries a dict
 class Clause:
     """One atomic instruction inside an item. Edits operate on clauses, not on whole items."""
 
