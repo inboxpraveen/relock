@@ -114,16 +114,36 @@ def _openai_key_for(base_url: str) -> str | None:
     return None
 
 
+class ReplyCutOff(ToolError):
+    """The model spent all of ``max_tokens`` without writing an answer, as a reasoning model does
+    when its reasoning alone fills it. Asking again the same way gives the same result."""
+
+
 def _reply_text(body: str) -> str:
     """The assistant text of a chat-completions response, or a clear :class:`ToolError`."""
     try:
         payload = json.loads(body)
-        content = payload["choices"][0]["message"].get("content")
+        choice = payload["choices"][0]
+        content = choice["message"].get("content")
+        finish = choice.get("finish_reason")
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise ToolError(f"LLM endpoint returned an unexpected response: {body[:300]!r}") from None
     if isinstance(content, list):  # content parts: [{"type": "text", "text": "..."}]
         content = "".join(p.get("text") or "" for p in content if isinstance(p, dict) and p.get("type") == "text")
-    return content if isinstance(content, str) else ""
+    content = content if isinstance(content, str) else ""
+    if finish == "length" and not strip_reasoning(content):
+        raise ReplyCutOff("the model used up max_tokens before it wrote an answer, probably on reasoning. Raise "
+                          "max_tokens (RELOCK_LLM_MAX_TOKENS), or turn the model's reasoning off")
+    return content
+
+
+def _max_tokens(value: int | None) -> int:
+    if value is not None:
+        return value
+    raw = os.environ.get("RELOCK_LLM_MAX_TOKENS") or "1024"
+    if not raw.strip().isdecimal() or int(raw) < 1:
+        raise ValueError(f"RELOCK_LLM_MAX_TOKENS must be a whole number of at least 1, not {raw!r}")
+    return int(raw)
 
 
 class OpenAICompatible:
@@ -140,7 +160,7 @@ class OpenAICompatible:
         *,
         api_key: str | None = None,
         temperature: float = 0.0,
-        max_tokens: int = 1024,
+        max_tokens: int | None = None,
         timeout: float = 120.0,
         system: str | None = None,
         json_mode: bool = False,
@@ -151,7 +171,7 @@ class OpenAICompatible:
         self.model = model or os.environ.get("RELOCK_LLM_MODEL") or "default"
         self.api_key = api_key or os.environ.get("RELOCK_LLM_API_KEY") or _openai_key_for(self.base_url)
         self.temperature = temperature
-        self.max_tokens = max_tokens
+        self.max_tokens = _max_tokens(max_tokens)  # else $RELOCK_LLM_MAX_TOKENS, else 1024
         self.timeout = timeout
         self.system = system
         self.json_mode = json_mode

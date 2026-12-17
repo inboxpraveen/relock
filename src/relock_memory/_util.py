@@ -129,13 +129,14 @@ def _json_default(o: Any) -> Any:
 
 
 def ts(value: Any) -> str | None:
-    """Normalise a driver timestamp (str or datetime) to an ISO string."""
+    """Normalise a driver timestamp (str or datetime) to an ISO string in UTC, which sorts as text.
+    Postgres returns times in the session's time zone."""
     if value is None:
         return None
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
-        return value.isoformat(timespec="microseconds")
+        return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
     return str(value)
 
 

@@ -573,7 +573,8 @@ class SQLStore:
         with self._tx(write=False) as cur:
             self._exec(cur, "SELECT v FROM relock_meta WHERE k = 'revision'")
             latest = int(cur.fetchone()[0])
-            self._exec(cur, "SELECT COUNT(DISTINCT rev) FROM relock_items WHERE rev > ?", (revision,))
+            self._exec(cur, "SELECT COUNT(DISTINCT rev) FROM relock_items WHERE rev > ? AND rev <= ?",
+                       (revision, latest))  # bounded: on Postgres a newer change can commit in between
             if int(cur.fetchone()[0]) == latest - revision:
                 self._exec(cur, "SELECT id, current_version, archived, rev FROM relock_items WHERE rev > ?", (revision,))
             else:

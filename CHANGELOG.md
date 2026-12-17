@@ -40,6 +40,10 @@ correction. See [the CLI page](docs/cli.md#import-an-existing-memory).
 
 ### Fixes
 
+- A reasoning model that spends all of `max_tokens` before answering is reported as such. It used to
+  be asked the same thing three times and then logged as "no JSON object found". Set the limit for
+  `relock serve` and `relock mcp` with `RELOCK_LLM_MAX_TOKENS`.
+- On Postgres, times are read as UTC whatever the server's time zone.
 - An authenticated correction is always shown to the rewriter. It could be hidden behind 20 newer
   errors.
 - Opening and closing an episode, recalls and predictions commit together with their audit events.

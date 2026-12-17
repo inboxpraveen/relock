@@ -18,7 +18,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from ._util import tokenize, truncate
 from .delta import DeltaError, Op, _norm, parse_ops, validate
-from .llm import extract_json
+from .llm import ReplyCutOff, extract_json
 from .types import Item
 
 log = logging.getLogger("relock_memory")
@@ -230,6 +230,11 @@ class LLMRewriter:
         for _ in range(self.max_attempts):
             try:
                 raw = self.llm(prompt + feedback)
+            except ReplyCutOff as e:  # the endpoint works, but another attempt would end the same way
+                self.last_error = str(e)
+                log.warning("relock rewriter %s: no edit for item %s v%d: %s", self.name, request.item.ref,
+                            request.item.version, e)
+                return self._fall_back(request)
             except Exception as e:  # endpoint down, auth error...: don't crash the agent's episode
                 self.last_error = f"{LLM_CALL_FAILED}: {type(e).__name__}: {e}"
                 log.warning("relock rewriter %s: the LLM call failed on item %s v%d (%s: %s)", self.name,
@@ -261,6 +266,9 @@ class LLMRewriter:
         if self.last_error and not self.last_error.startswith(LLM_CALL_FAILED):
             log.warning("relock rewriter %s: no valid edit for item %s v%d after %d attempt(s); last problem: %s",
                         self.name, request.item.ref, request.item.version, self.max_attempts, self.last_error)
+        return self._fall_back(request)
+
+    def _fall_back(self, request: RewriteRequest) -> Proposal | None:
         if self.fallback is None:
             return None
         log.info("relock rewriter %s: falling back to %s for item %s v%d", self.name,

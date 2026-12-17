@@ -84,6 +84,9 @@ mem = relock.Memory("agent.db", rewriter=relock.LLMRewriter(llm))
 ```
 
 With no arguments it reads `RELOCK_LLM_BASE_URL`, `RELOCK_LLM_MODEL` and `RELOCK_LLM_API_KEY`.
+`max_tokens` (or `RELOCK_LLM_MAX_TOKENS`, default 1024) covers a reasoning model's thinking as well as
+its answer. If the log says the model used it up before answering, raise it to 8000 or so, or turn
+reasoning off through `extra_body`.
 `OPENAI_API_KEY` is used only when the base URL is `api.openai.com`; it is never sent to another
 endpoint.
 

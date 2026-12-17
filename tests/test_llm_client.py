@@ -117,3 +117,39 @@ def test_end_to_end_llm_rewrite_through_http(tmp_path):
         assert mem.get("f").author == "llm:m"
         assert "[c1] Call get with MM/DD/YYYY." in stub.requests[0]["body"]["messages"][-1]["content"]
         mem.close()
+
+
+def test_a_reply_cut_off_by_reasoning_is_named_and_not_asked_again(caplog):
+    cut = {"choices": [{"message": {"content": "<think>hmm"}, "finish_reason": "length"}]}
+    with _Stub([(200, cut)]) as stub:
+        rewriter = rl.LLMRewriter(OpenAICompatible(stub.url, model="m"))
+        m = rl.Memory(":memory:", rewriter=rewriter)
+        m.add("T", ["do a"], key="t", tools=["f"])
+        for _ in range(2):
+            with m.episode("x") as ep:
+                ep.use("t")
+                decision = ep.tool_result("f", signal=rl.Signal.tool_error("bad", error_class="programmatic"))[0]
+        assert len(stub.requests) == 1
+        assert "max_tokens" in decision.decision.reason and caplog.text.count("RELOCK_LLM_MAX_TOKENS") == 1
+        event, = m.events("t", type="declined")
+        assert not event["data"]["unreachable"]  # asked again in an hour, not every minute
+        for _ in range(2):  # the fallback still applies a stated correction
+            with m.episode("x") as ep:
+                ep.use("t")
+                ep.tool_result("f", signal=rl.Signal.tool_error("bad", error_class="programmatic", correction="do b"))
+        assert "do b" in m.get("t").text
+
+
+def test_a_partial_answer_is_still_returned():
+    part = {"choices": [{"message": {"content": "half an ans"}, "finish_reason": "length"}]}
+    with _Stub([(200, part)]) as stub:
+        assert OpenAICompatible(stub.url, model="m")("hi") == "half an ans"
+
+
+def test_max_tokens_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv("RELOCK_LLM_MAX_TOKENS", "9000")
+    assert OpenAICompatible("http://x/v1").max_tokens == 9000
+    assert OpenAICompatible("http://x/v1", max_tokens=5).max_tokens == 5
+    monkeypatch.setenv("RELOCK_LLM_MAX_TOKENS", "lots")
+    with pytest.raises(ValueError, match="RELOCK_LLM_MAX_TOKENS"):
+        OpenAICompatible("http://x/v1")

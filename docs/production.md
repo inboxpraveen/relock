@@ -189,7 +189,8 @@ two columns rather than relying on the absolute numbers. A range is the spread b
 | first recall in a new process | 3.7 s | 4.0 s | 21 to 25 s |
 | heap | 130 MB | 74 MB | 366 MB |
 
-- **Start-up:** the first recall reads every item and builds the index. `relock serve` does this in
+- **Start-up:** the first recall reads every item and builds the index. (The 1 s and 7 s given here
+  for 0.4.0 counted only the reading.) `relock serve` does this in
   the background when it starts. In your own process, call `mem.warm()` before taking traffic.
 - **Threads:** ranking is pure Python, so recalls in one process share one core. At 100,000 items
   that is about 15 recalls a second; run more processes for more.

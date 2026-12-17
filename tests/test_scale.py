@@ -456,3 +456,28 @@ def test_hybrid_search_returns_as_many_items_as_asked_for(store):
     m = rl.Memory(store, embed=lambda texts: [_vector(t) for t in texts])
     m.add_many([{"title": f"T{i}", "clauses": ["same words"]} for i in range(70)])
     assert len(m.search("same", k=60)) == 60
+
+
+# ---------------------------------------------------------------------- differences between databases
+def test_driver_times_in_any_zone_compare_as_text():
+    from datetime import datetime, timedelta, timezone
+
+    from relock_memory._util import ts
+    at = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+    for hours in (-8, 0, 5.5):
+        local = at.astimezone(timezone(timedelta(hours=hours)))
+        assert ts(local) == "2026-12-17T10:00:00.000000+00:00"
+
+
+def test_an_unstamped_change_is_found_when_a_stamped_one_lands_during_the_read(store):
+    """0.2 writers advance the revision without stamping the item; Postgres can show a later
+    commit between two statements of one read."""
+    m = rl.Memory(store)
+    old, new = m.add("Old", ["x"], key="old"), m.add("New", ["y"], key="new")
+    with store._tx() as cur:
+        store._exec(cur, "SELECT v FROM relock_meta WHERE k = 'revision'")
+        seen = int(cur.fetchone()[0])
+        # Revision seen+1 was made by an old writer; seen+2 is stamped but not yet counted in meta.
+        store._exec(cur, "UPDATE relock_meta SET v = ? WHERE k = 'revision'", (str(seen + 1),))
+        store._exec(cur, "UPDATE relock_items SET rev = ? WHERE id = ?", (seen + 2, new.id))
+    assert {i.key for i in store.changed_since(seen, old.created_at)} == {"old", "new"}
