@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 - 2026-12-17
 
 - Documentation: a rewritten README and first pages that start from the problem, and a new
   [use cases](docs/use-cases.md) page.
