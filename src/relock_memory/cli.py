@@ -398,8 +398,8 @@ def _add_global_options(p: argparse.ArgumentParser, default: Any) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="relock", description="Agent memory that unlocks on recall, rewrites on "
-                                                           "surprise, and re-locks.")
+    p = argparse.ArgumentParser(prog="relock", description="Memory for AI agents that makes corrections "
+                                                           "stick. Look at it, fix it, or undo a change.")
     p.add_argument("--version", action="version", version=f"relock {__version__}")
     _add_global_options(p, None)
     sub = p.add_subparsers(dest="cmd", required=True)

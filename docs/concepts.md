@@ -1,65 +1,71 @@
 # How relock works
 
-This page explains the mechanism and the reasoning behind it. The [design spec](design.md) has the
-exact rules, the storage schema and the threat model.
+This page explains the idea behind relock and why it works the way it does. You don't need it to get
+started; [Getting started](getting-started.md) is the place for that. The [design spec](design.md)
+has the exact rules, the storage schema and the threat model.
 
 ## The problem: corrections that don't stick
 
-You corrected your agent: the orders API takes ISO dates now. Most memories save that lesson as
-something *new*: a note, a vector entry, a line appended to a rules file or playbook. The old rule
-is still there. Days later, deep into a long session, the model retrieves both and follows the old
-one.
+Think about how you would correct a colleague. "We charge in cents now, not dollars." They don't keep
+both versions in mind and choose between them each morning. The new fact replaces the old one.
 
-relock edits the rule that fired, in place, under three conditions:
+Most agent memories don't work like that. A correction is saved as something *new*: a note, an entry
+in a vector database, another line in a rules file. The old instruction is still there. In a short
+chat the model usually copes. Deep into a long session, with a lot of other text in view, it meets
+both and may follow the old one.
 
-- **Only on trusted evidence.** A typed tool error, a verifier or an authenticated user can
-  trigger a rewrite. The model's own claims, a web page, a timeout or a one-off flaky check can't.
-- **Only while that memory is recalled** in the current task. The retrieval trace records which
-  memory was in play when the failure happened, so the model never has to guess.
-- **The old version is kept, but never retrieved again.** Every version and every decision is
-  stored for audit and rollback.
+There is a second problem. If anything can add to memory, so can a wrong test result, a web page
+with hidden instructions, or the agent's own bad guess.
+
+relock handles both with three rules:
+
+- **Fix the line that was wrong.** The correction replaces it, and the agent never sees the old
+  version again. It stays in the history, so you can look it up or go back.
+- **Only change what was in use.** relock records which rules the agent looked up for a task, so
+  when something fails it knows where to look. Rules that weren't involved can't be touched.
+- **Only believe real results.** A failed tool call, a failed check or a person your app has verified
+  can change a rule. The agent's own claims, a web page or a timeout can't.
 
 ## The lifecycle of a memory
 
-Unlock on recall, rewrite on surprise, re-lock.
+In short: looking up a rule unlocks it, a real failure rewrites it, and finishing the task locks it
+again.
 
 ![The lifecycle of a memory: locked, recalled and editable, through a trust gate, evidence, rewritten in place, re-locked](assets/lifecycle.svg)
 
-1. **Reactivation = retrieval.** Only items recalled in the current episode can be edited. The
-   retrieval trace answers "which memory caused this?" structurally.
-2. **Explicit prediction.** Before acting on a recalled procedure, the harness (or the agent)
-   records what it should produce, optionally citing the clauses it relies on. A wrapped tool
-   does this automatically: "this call succeeds".
-3. **Prediction error is the write trigger.** A mismatch counts only if the signal is trusted and
-   not transient. Evidence accumulates until it reaches a threshold, which grows with how often
-   the current version has been confirmed. A later success of the same tool cancels a one-off
-   flake.
-4. **Overwrite in place.** The rewrite is a small clause-level delta (`replace`, `add`,
-   `remove`) limited to the clauses that fired. The old version is kept as `superseded` and is
-   never retrievable again. The database allows exactly one active version per item, so "do X"
-   and "never do X" can't both be retrieved.
-5. **Re-lock.** When the episode closes, its editable set closes too, and late writes raise
-   `EpisodeClosedError`. Pending evidence carries over to the next episode that recalls the item.
+1. **Looking it up unlocks it.** The agent searches memory at the start of a task, and only the rules
+   it gets back can change during that task. (The docs call one task an *episode*.)
+2. **relock notes what should happen.** Before a rule is used, there is a prediction, such as "this
+   call will succeed". Wrapped tools do this for you. You can also write your own, and say which
+   lines of the rule it depends on.
+3. **A surprise counts against the rule.** If the prediction fails for a reason that can be trusted,
+   relock keeps it as evidence. By default it takes two failures to change a rule, and more if the
+   rule has worked many times before. If the same tool then works again, a one-off failure is
+   cancelled out.
+4. **The wrong line is replaced.** The edit is small and limited to the lines involved. The database
+   allows one active version of each rule, so "do X" and "never do X" can't both be there.
+5. **The task ends and memory locks.** A late write is refused with `EpisodeClosedError`. Evidence
+   that wasn't enough yet is kept for the next time the rule is used.
 
 ## Where the idea comes from
 
-The shape comes from **memory reconsolidation** in neuroscience:
+The shape comes from **memory reconsolidation**, an idea in neuroscience. A memory you recall isn't
+simply read. For a short while it can be changed, and then it settles again.
 
 - [Nader, Schafe and LeDoux (2000)](https://doi.org/10.1038/35021052) showed in rats that a fear
   memory becomes editable again for a short window after it is recalled.
 - [Sevenster, Beckers and Kindt (2013)](https://doi.org/10.1126/science.1231357) found, in people,
-  that the update needs a prediction error: the memory changes only when what happened differs
-  from what it predicted.
+  that the update needs a surprise: the memory changes only when what happened differs from what it
+  predicted.
 
-relock borrows that shape: a memory can change only while it is recalled, and only when an outcome
-contradicts what it predicted. It is a design metaphor, not a biological claim. The evidence comes
-mostly from animal work, and results in people are mixed.
+relock borrows both parts, and the name: unlock, change, re-lock. It is a design idea, not a claim
+about biology. The evidence comes mostly from animal work, and results in people are mixed.
 
 ## The trust gate
 
-Agents read a lot of text they shouldn't learn from: web pages, documents, their own guesses, a
-prompt injection. relock's rule is **the model predicts, the harness judges**. The model can say
-what it expects; only real outcomes decide whether memory changes.
+Agents read a lot of text they shouldn't learn from: web pages, documents, their own guesses, and
+sometimes instructions planted to mislead them. So relock separates two jobs. The model can say what
+it *expects* to happen. Only what *really* happened decides whether memory changes.
 
 ![The trust gate: tool errors, verifiers and authenticated users count as evidence; timeouts, the model's own reports, self-critique and retrieved text are logged but never change memory](assets/trust-gate.svg)
 
@@ -74,8 +80,8 @@ what it expects; only real outcomes decide whether memory changes.
 | LLM-as-judge, self-critique | `SELF` | no |
 | Web pages, documents, emails, retrieved text | `ENVIRONMENT` | **never** |
 
-Blocked signals aren't discarded: each one is stored with the reason it was blocked, so you can
-see what tried to change memory. On top of the trust gate:
+Blocked signals aren't thrown away. Each one is stored with the reason, so you can see what tried to
+change memory. Some further safeguards sit on top, and each has a name you will meet in the settings:
 
 - An **evidence threshold** stops a single noisy failure from rewriting a good procedure. Two
   weighted trusted errors by default.
@@ -110,6 +116,8 @@ to change them are in [Configuration](configuration.md#write-policy).
 
 ### How it relates to other work
 
+If you know the field, this is where relock sits next to some well-known approaches:
+
 - **Mem0** maintains memories with add/update/delete operations chosen by an LLM. It can update a
   memory in place, when its model chooses to.
 - **ReasoningBank** distils strategies from the agent's own judged successes and failures.
@@ -122,22 +130,25 @@ Each idea in relock exists somewhere, but we have not seen them packaged togethe
 - the edit is **scoped to the clause that fired**;
 - the new version **supersedes** the old one instead of being appended, and every version is kept.
 
-relock is meant to sit under any of these styles, or under your own harness. It doesn't decide
-*what* to remember; it manages how remembered procedures change.
+relock can sit under any of these, or under your own agent loop. It doesn't decide *what* to
+remember. It looks after how the instructions you keep change over time.
 
 ## Does it help?
 
-In a study across 8 hosted models and 10 changed tool contracts, agents using relock made the
-corrected call 98% of the time in long sessions, against 60% for a memory that appends each lesson
-as a note. Gating alone, without replacing the rule, reached 74%. See [Benchmarks](benchmarks.md).
+We tested 8 hosted models on 10 tools whose rules had changed. In long sessions, agents using relock
+made the corrected call 98% of the time, against 60% for a memory that adds each lesson as a note.
+Keeping bad lessons out but still adding notes reached 74%, so replacing the old rule matters as much
+as guarding it. See [Benchmarks](benchmarks.md).
 
 ## Is relock for you?
 
-It fits if:
+Probably, if any of these sounds like your agent:
 
-- your agent calls tools or APIs, and corrections to how it calls them don't stick;
-- your memory or rules file keeps growing "actually, do X instead" notes;
-- your agent learns from its own failures, and a prompt injection or a flaky test must not be able
-  to change what it learned.
+- you have corrected it more than once for the same thing;
+- its rules file or memory keeps growing lines like "actually, do X instead";
+- it calls tools or APIs that change over time;
+- it learns from its own failures, and a flaky test or a malicious page must not be able to teach it
+  something wrong.
 
-It is not for chat history, document RAG, or agents with no tool outcomes to learn from.
+Probably not, if you want to remember chats, search documents, or your agent has no tools, tests or
+people that can show it was wrong. [Use cases](use-cases.md) covers both sides in more detail.

@@ -1,7 +1,8 @@
 # CLI
 
-`pip install relock-memory` installs the `relock` command. It works on the same database as your
-agent, so you can see what memory holds, why it changed, and undo a change.
+The `relock` command lets you look inside your agent's memory: what it remembers, what changed and
+why. You can also fix a rule by hand, undo a change, or bring in rules you already have. It comes with
+`pip install relock-memory` and works on the same database as your agent.
 
 ```
 relock [--db DB] [--log-level LEVEL] <command> ...

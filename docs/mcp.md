@@ -1,18 +1,25 @@
 # The MCP server
 
-Use `relock mcp --require-review` to [queue changes for human approval](production.md#review-changes-before-rollout).
-The agent cannot approve proposals through MCP.
+Use this page to give Claude Code, Cursor, VS Code or any other MCP client a memory that fixes its own
+outdated rules. There is no code to write. The OpenAI Agents SDK, LangGraph and PydanticAI can
+connect to it too.
 
-`relock mcp` serves relock over the Model Context Protocol, so Claude Code, Cursor, VS Code, the
-OpenAI Agents SDK, LangGraph, PydanticAI and any other MCP client can use it with configuration
-only.
+It works like this. Your assistant looks up the rules for a task before it starts. When the work is
+done, it asks relock to run a check you chose, such as your test suite. If a rule keeps leading to
+failed checks, relock replaces the line that was wrong.
 
-Here the agent itself calls the memory tools. That changes the trust picture: **nothing the agent
-writes is trusted by default**. Trusted outcomes come from **verifiers**, commands that whoever
-starts the server fixes in advance.
+Two things to know before you set it up:
+
+- **The assistant can't change a rule by saying it is wrong.** It may have read that somewhere. Only
+  your checks count, and you decide what they are when you start the server.
+- **A failed check doesn't say what the right rule is**, so relock needs a model to write the fix. Any
+  OpenAI-compatible model works, local or hosted. Without one, failures are recorded and the rule
+  stays as it is until you change it with [`relock edit`](cli.md#change-memory-by-hand).
 
 If you already keep rules in `CLAUDE.md`, `AGENTS.md` or the MCP memory server, load them first with
-[`relock import`](cli.md#import-an-existing-memory).
+[`relock import`](cli.md#import-an-existing-memory). To approve each change before it takes effect,
+add `--require-review` and see [review](production.md#review-changes-before-rollout). The assistant
+can't approve its own changes.
 
 ## Set it up
 
@@ -24,7 +31,8 @@ Most clients take a JSON server entry:
     "relock": {
       "command": "uvx",
       "args": ["--from", "relock-memory[mcp]", "relock", "--db", "/path/to/relock.db", "mcp",
-               "--verifier", "tests=pytest -q", "--verifier", "lint=ruff check ."]
+               "--verifier", "tests=pytest -q", "--verifier", "lint=ruff check .",
+               "--llm-base-url", "http://localhost:11434/v1", "--llm-model", "YOUR_MODEL"]
     }
   }
 }
@@ -35,8 +43,11 @@ server. If you installed `relock-memory[mcp]` with pip instead, use `"command": 
 the first two arguments. In Claude Code the same server is one command:
 
 ```
-claude mcp add relock -- uvx --from "relock-memory[mcp]" relock --db relock.db mcp --verifier tests="pytest -q"
+claude mcp add relock -- uvx --from "relock-memory[mcp]" relock --db relock.db mcp --verifier tests="pytest -q" --llm-base-url http://localhost:11434/v1 --llm-model YOUR_MODEL
 ```
+
+The address above is Ollama's. For a hosted model, use its address and put the key in the
+`RELOCK_LLM_API_KEY` environment variable of the server.
 
 Verifier commands run in the server's working directory, which depends on the client. Pass
 `--cwd /path/to/project` to pin it.
@@ -76,8 +87,9 @@ default:
 
 The agent can only pick a verifier by name. The server runs the command and reads the exit code
 itself, so two red verifier runs are enough evidence for a rewrite. The agent's own words never
-reach the rewriter. The verifier's output does, so that an [LLM rewriter](configuration.md#rewriters)
-can work out the fix from a failing check. That output can include text the agent influenced,
+reach the rewriter. The verifier's output does, because the [LLM rewriter](configuration.md#rewriters)
+works out the fix from it. (The default rewriter needs no model, but it only applies a correction
+that came with the failure, and a verifier doesn't give one.) That output can include text the agent influenced,
 such as messages in tests it wrote, so review rewrites made this way (`relock history`). Where the
 agent can edit what a verifier prints, start the server with `--untrusted-verifier-output`: a red
 run still counts as evidence, but its output never reaches the rewriter, which then knows only

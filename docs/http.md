@@ -1,7 +1,8 @@
 # relock from any language: the HTTP API
 
-`relock serve` exposes relock as a small JSON API. Any code that can send an HTTP request can use
-it, in Rust, TypeScript, Go, Java, C#, Ruby or a shell script, with no Python in your stack. The
+Your agent doesn't have to be written in Python to have a memory that fixes its own rules. Run
+`relock serve`, or the Docker image, and talk to it over HTTP from TypeScript, Rust, Go, Java, C#,
+Ruby or a shell script. Ask for the rules before a task, and report how each tool call went. The
 contract is [`docs/openapi.json`](openapi.json) (OpenAPI 3.1), which is also served at
 `GET /v1/openapi.json`, so you can generate a typed client.
 

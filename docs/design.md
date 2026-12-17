@@ -1,7 +1,8 @@
 # relock design
 
-This document specifies the mechanism precisely: data model, lifecycle, gates, storage and
-threat model. [How relock works](concepts.md) covers the why.
+This is the precise version, for people who want to check the details, build on relock or review its
+security: data model, lifecycle, gates, storage and threat model. For the ideas in plain language,
+read [How relock works](concepts.md) first.
 
 ## Data model
 

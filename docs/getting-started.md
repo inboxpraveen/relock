@@ -1,7 +1,11 @@
 # Getting started
 
-This page takes you from install to a first in-place rewrite, then shows how to inspect and undo
-it. Everything runs locally, with no model and no API key.
+In about ten minutes, you'll give an agent a rule that is out of date, watch it fail, and see relock
+fix the rule. Then you'll look at what changed and undo it. Everything runs on your machine, with no
+model and no API key.
+
+The example is an orders API that used to take dates as `03/14/2026` and now wants `2026-03-14`. Your
+agent still remembers the old way.
 
 ## Install
 
@@ -27,8 +31,9 @@ docker run -p 8765:8765 -e RELOCK_TOKEN=change-me -v relock-data:/data ghcr.io/i
 
 ## 1. Store a procedure
 
-A memory **item** is a short procedure: a title and a list of **clauses**, one imperative sentence
-each. Clauses get stable ids (`c1`, `c2`, ...), so a later fix can replace exactly one of them.
+First, the rule your agent remembers. relock stores it as an **item**: a title and a list of short
+instructions, called **clauses**. Each clause has an id (`c1`, `c2`, ...), so a later fix can replace
+exactly one of them and leave the rest alone.
 
 ```python
 import relock_memory as relock
@@ -53,8 +58,8 @@ Already keep rules in `CLAUDE.md`, `AGENTS.md` or another memory tool? Bring the
 
 ## 2. Wrap the tool
 
-Wrap the real tool with `@mem.wrap`. Its outcome, not the model's opinion of it, is the signal
-relock learns from.
+Next, put `@mem.wrap` on the real tool. relock learns from whether the call works, not from what the
+model thinks about it.
 
 ```python
 import re
@@ -79,8 +84,8 @@ def get_orders(date: str) -> list[dict]:
 
 ## 3. Run each task in an episode
 
-An **episode** is one task. Recalling memory inside it makes the recalled items editable for that
-task only. When the `with` block ends, the episode re-locks.
+An **episode** is one task. The agent looks up its rules inside it, and only those rules can change
+until the task ends. When the `with` block finishes, they are locked again.
 
 ```python
 with mem.episode("orders for March 14") as ep:
@@ -119,10 +124,9 @@ for attempt in range(1, 4):
 3 [{'id': 1, 'date': '2026-03-14'}]
 ```
 
-The first failure is evidence, but one failure is not enough: it could be a fluke. The second
-reaches the default threshold, and relock rewrites clause `c2` in place. The third task recalls
-the new version and succeeds. There is no "actually, use ISO dates" note next to the old rule;
-the old rule is gone from retrieval.
+One failure could be a fluke, so after the first one relock only takes note. After the second, it
+replaces clause `c2`. The third task looks up the new version and works. There is no "actually, use
+ISO dates" note sitting next to the old rule, because the agent no longer sees the old rule at all.
 
 The whole loop is in [`examples/01_quickstart.py`](../examples/01_quickstart.py).
 
@@ -167,6 +171,7 @@ output is invalid after retries, relock falls back to `HintRewriter`. See
 
 ## Next steps
 
+- [Use cases](use-cases.md): find the setup closest to yours.
 - [How relock works](concepts.md): what can and can't change memory, and why.
 - [Python integration](python.md): explicit predictions, verifiers, human corrections,
   several agents, `Toolkit` and LangChain.

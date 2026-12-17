@@ -5,16 +5,17 @@ build-backend = "hatchling.build"
 [project]
 name = "relock-memory"
 version = "0.5.0"
-description = "Agent memory that fixes the rule that fired, in place and only on trusted evidence, so corrected mistakes don't come back. Python, HTTP (any language), MCP."
+description = "Memory for AI agents that makes corrections stick: when a tool call or test fails, relock fixes the outdated rule instead of adding another note. Python, MCP (Claude Code, Cursor) and HTTP for any language."
 dynamic = ["readme"]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Praveen Kumar" }]
 keywords = [
-  "agents", "llm", "memory", "agent-memory", "reconsolidation",
-  "procedural-memory", "self-improving", "mcp", "langchain", "langgraph",
-  "tool-calling", "openapi", "prompt-injection",
+  "ai-agents", "agent-memory", "llm-memory", "llm", "agents", "memory",
+  "self-improving-agents", "mcp", "mcp-server", "claude-code", "cursor",
+  "agents-md", "langchain", "langgraph", "tool-calling", "prompt-injection",
+  "memory-poisoning", "procedural-memory", "reconsolidation",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -48,6 +49,8 @@ relock = "relock_memory.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/inboxpraveen/relock"
+Documentation = "https://github.com/inboxpraveen/relock/blob/main/docs/README.md"
+"Use cases" = "https://github.com/inboxpraveen/relock/blob/main/docs/use-cases.md"
 Repository = "https://github.com/inboxpraveen/relock"
 Issues = "https://github.com/inboxpraveen/relock/issues"
 Changelog = "https://github.com/inboxpraveen/relock/blob/main/CHANGELOG.md"

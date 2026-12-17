@@ -1,4 +1,4 @@
-"""relock - agent memory that unlocks on recall, rewrites on surprise, and re-locks.
+"""relock - memory for AI agents that makes corrections stick.
 
 Most agent memories fix mistakes by *appending* ("don't do X"), which leaves the
 old instruction retrievable; under long context or compaction the old default

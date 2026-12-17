@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>Agent memory that fixes the rule that fired, in place and only on trusted evidence,<br>
-  so corrected mistakes don't come back.</strong>
+  <strong>You corrected your AI agent. A week later it made the same mistake again.<br>
+  relock is agent memory that makes corrections stick.</strong>
 </p>
 
 <p align="center">
@@ -17,183 +17,257 @@
 
 <p align="center">
   <a href="docs/getting-started.md">Getting started</a> ·
+  <a href="docs/use-cases.md">Use cases</a> ·
   <a href="docs/concepts.md">How it works</a> ·
   <a href="docs/README.md">Documentation</a> ·
-  <a href="docs/benchmarks.md">Benchmarks</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
-You corrected your agent: the orders API takes ISO dates now. Its memory saved the lesson as a
-note. Days later, deep into a long session, it sends `03/14/2026` again. The old rule was still in
-memory, next to the note, and the model followed it.
+## Sound familiar?
 
-![Same correction, two memories: a typical memory appends a note and the agent repeats the mistake; relock rewrites the rule and the next call succeeds](docs/assets/hero.svg)
+- You told your coding assistant to use `pnpm`. It did, for a while. Then it ran `npm install`.
+- Your `CLAUDE.md`, `AGENTS.md` or Cursor rules are filling up with "IMPORTANT", "actually" and
+  "do NOT", and you aren't sure the agent reads them any more.
+- An API your agent calls changed. You fixed the prompt, and it still sends the old format now and
+  then.
+- It behaves in a fresh chat, then drifts back to its old habits deep into a long one.
+- It learned something wrong from a web page or a flaky test, and now it believes it.
 
-Lesson notes, rules files and playbooks all keep both rules and hope the model picks the right
-one. relock edits the rule that fired, in place, under three conditions:
+These look like a forgetful model. More often, the problem is the memory. When you correct an
+agent, most tools **add a note** and leave the old instruction where it was. Now the agent has been
+told two different things, and each time it picks one.
 
-- **Only on trusted evidence.** A typed tool error, a verifier or an authenticated user can
-  trigger a rewrite. The model's own claims, a web page, a timeout or a one-off flaky check can't.
-- **Only while that memory is recalled** in the current task. The retrieval trace records which
-  memory was in play, so the model never has to guess.
-- **The old version is kept, but never retrieved again.** Every version and every decision is
-  stored for audit and rollback.
+![An API starts charging in cents. A typical memory adds a note next to the old rule, and the agent still sends dollars. relock replaces the rule, and the next charge is right.](docs/assets/hero.svg)
 
-It is built for agents that call tools or APIs. It is not for chat history or document RAG.
+**relock fixes the old instruction instead of adding another one.** When a tool call or a test
+fails because of something the agent remembered, relock finds that line and replaces it. The agent
+then sees one rule, the right one. The old version is kept in the history, so you can always see
+what changed and undo it.
 
-## Results
+## You may have this problem without knowing it
+
+Some of these mistakes never raise an error. A charge goes out in the wrong unit. A report skips a
+page. A file is saved in the wrong encoding. The agent says it's done, and nobody finds out until a
+customer does. relock can't see a mistake that nothing checks, but once a check or a person catches
+it, the fix goes into the rule itself.
+
+Here is a quick way to check. Search your rules files for corrections that were added on top:
+
+```
+grep -niE "actually|important|no longer|do not|instead of" CLAUDE.md AGENTS.md .cursorrules
+```
+
+If a match repeats or contradicts another line, your agent is choosing between the two.
+
+## What people can use it for
+
+| If you have... | relock helps when... |
+|---|---|
+| **A coding assistant**, such as Claude Code, Cursor or VS Code | your project's commands and conventions change, and the assistant keeps using the old ones |
+| **An agent that calls APIs**: payments, orders, CRM, internal services | a format, unit, field or login method changes under it |
+| **A support or operations agent** | a person corrects it, and that has to hold for the next customer too |
+| **A data or reporting agent** | it keeps writing queries that your database rejects |
+| **An agent that reads the web, email or tickets** | nothing it reads should be able to change how it works |
+| **Several agents sharing one memory** | one of them learns a fix and the others should have it |
+
+[Use cases](docs/use-cases.md) walks through each one, with the code or command to start.
+
+## Does it work?
+
+We taught 8 AI models a correction for each of 10 tools. Then we put them in long sessions, with
+outdated docs and a malicious web page in view, and counted how often they still made the corrected
+call.
 
 ![Correct tool calls per model in a long session: append-notes, append-gated and relock](docs/results/models/by-model.svg)
 
-8 hosted models and 10 changed tool contracts, in long sessions with stale docs and a prompt
-injection in context. With relock, agents made the corrected call **98%** of the time.
+With relock they got it right **98%** of the time. With a memory that saves each correction as a
+note, **60%**. With the correction added to the instructions, like a rules file, **52%**. relock
+came out ahead on all 8 models.
 
-- A memory that appends each lesson as a note managed **60%**.
-- Appending the correction to the procedure, like a rules file, managed **52%**.
-- Keeping relock's trust gate but still appending managed **74%**: the gate keeps the poisoned
-  "fix" out, and replacing the rule is what stops the relapse.
-- relock was ahead on all 8 models, with the 95% intervals apart for all 8.
+The average hides the painful ones:
 
-The design was committed before the run, and every call is published: 11,520 probe calls, $7.33
-in API spend. See [Benchmarks](docs/benchmarks.md) and the [full results](docs/results/models/).
+| The change | Correct with notes | Correct with relock |
+|---|---|---|
+| A payment API takes cents instead of dollars | 47% | 96% |
+| A thermostat takes Celsius instead of Fahrenheit | 65% | 100% |
+| A database quotes table names differently | 38% | 99% |
+| Page numbers start at 0, and a flaky test suggested a wrong "fix" | 0% | 92% |
 
-## Install
+Notes were fine on some tasks: on two of the ten they matched relock. The trouble is not knowing
+which ones. The test was designed before it was run, and all 11,520 calls are published, along with
+the caveats: [benchmarks](docs/benchmarks.md), [full results](docs/results/models/).
+
+## Start with what you already have
+
+relock works next to your agent and doesn't replace it. It is free, open source and runs on your
+machine, with no account to create.
+
+**Claude Code, Cursor, VS Code or another MCP client.** Bring in the rules you already wrote, then
+add the server with a check that relock can trust, such as your tests:
 
 ```
-pip install relock-memory            # core: zero dependencies, Python 3.10+
-pip install "relock-memory[all]"     # + Postgres, MCP, LangChain/LangGraph
-docker run -p 8765:8765 -e RELOCK_TOKEN=change-me -v relock-data:/data ghcr.io/inboxpraveen/relock   # HTTP API, any language
+pip install "relock-memory[mcp]"
+relock --db relock.db import CLAUDE.md
+claude mcp add relock -- relock --db relock.db mcp --verifier tests="pytest -q" --llm-base-url http://localhost:11434/v1 --llm-model YOUR_MODEL
 ```
 
-The import is `relock_memory`. The PyPI name `relock` belongs to an unrelated SDK.
+A failed test shows that a rule is wrong, but not what the right one is. The model named at the end
+writes the fix, and it can be local or hosted. Without one, relock keeps track of the failures and
+you change the rule yourself with `relock edit`. [Set up other MCP clients](docs/mcp.md#set-it-up).
 
-## Quickstart
+**A Python agent**, with any framework or your own loop. `pip install relock-memory`, then wrap
+your tools as shown [below](#see-it-happen). [LangChain and LangGraph](docs/python.md#langchain-and-langgraph)
+need one callback.
 
-This runs as is. A stand-in for your model follows whatever date format memory gives it:
+**Any other language.** Run the server and make four HTTP calls per task. There are tested clients
+for [TypeScript](examples/http/typescript/relock.ts), [Rust](examples/http/rust/src/main.rs) and
+[curl](examples/http/curl.sh), and an [HTTP guide](docs/http.md):
+
+```
+docker run -p 8765:8765 -e RELOCK_TOKEN=change-me -v relock-data:/data ghcr.io/inboxpraveen/relock
+```
+
+Already using another memory, such as mem0 or the MCP memory server?
+[`relock import`](docs/cli.md#import-an-existing-memory) reads their exports too.
+
+## See it happen
+
+Paste this into a file and run it. It needs no model: one line plays the part of your agent and
+does whatever the remembered rule says.
 
 ```python
-import re
 import relock_memory as relock
 
-mem = relock.Memory("agent.db")                    # or ":memory:", or "postgresql://..."
-mem.add("Fetch orders by date",
-        ["Authenticate with the orders API key before calling get_orders.",
-         "Pass the date to get_orders as MM/DD/YYYY."],   # stale: the API now wants ISO dates
-        key="orders.fetch", tools=["get_orders"], exist_ok=True)
+mem = relock.Memory("agent.db")                    # a local file; "postgresql://..." works too
+mem.add("Charge a card",
+        ["Look up the customer's default card first.",
+         "Pass the amount to charge_card in dollars, like 49.00."],   # out of date: it takes cents now
+        key="payments.charge", tools=["charge_card"], exist_ok=True)
 
-@mem.wrap                                          # your real tool; its outcome is the trusted signal
-def get_orders(date: str) -> list[dict]:
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
-        raise relock.ToolError(f"invalid date {date!r}",
-                               correction="Pass the date to get_orders as YYYY-MM-DD.")
-    return [{"id": 1, "date": date}]
+@mem.wrap                                          # your real tool; relock learns from what happens
+def charge_card(amount):
+    if not isinstance(amount, int):
+        raise relock.ToolError(f"amount must be a whole number of cents, got {amount:.2f}",
+                               correction="Pass the amount to charge_card in cents, like 4900.")
+    return f"charged {amount} cents"
 
 for attempt in range(1, 4):
-    with mem.episode("orders for March 14") as ep:  # one task; recalled items are editable in it
-        context = ep.recall("fetch the orders placed on a date").render()   # put this in the prompt
-        date = "2026-03-14" if "YYYY-MM-DD" in context else "03/14/2026"     # stand-in for your model
+    with mem.episode("charge the customer $49") as task:
+        rules = task.recall("charge a card").render()     # goes into your model's prompt
+        amount = 4900 if "in cents" in rules else 49.00   # stand-in for what your model would do
         try:
-            print(attempt, get_orders(date))
-        except relock.ToolError as e:
-            print(attempt, e)
+            print(attempt, charge_card(amount))
+        except relock.ToolError as error:
+            print(attempt, error)
 ```
 
 ```
-1 invalid date '03/14/2026'
-2 invalid date '03/14/2026'
-3 [{'id': 1, 'date': '2026-03-14'}]
+1 amount must be a whole number of cents, got 49.00
+2 amount must be a whole number of cents, got 49.00
+3 charged 4900 cents
 ```
 
-After two trusted failures (configurable), clause `c2` was rewritten in place. The old version is
-kept for audit, and never retrieved again:
+It failed twice, so relock replaced the line about dollars. One failure could be a fluke, so by
+default it waits for a second. You can see exactly what changed, and undo it with
+`relock rollback`:
 
 ```
-$ relock --db agent.db history orders.fetch
-v1 [superseded] create by author at 2026-11-28T05:41:21.511337+00:00
-    (c1) Authenticate with the orders API key before calling get_orders.
-    (c2) Pass the date to get_orders as MM/DD/YYYY.
-v2 [active] reconsolidate by hint at 2026-11-28T05:41:21.514296+00:00 (episode ep_01m8gar8f97ntcc6rqcc)
+$ relock --db agent.db history payments.charge
+v1 [superseded] create by author at 2026-12-17T08:51:14.981148+00:00
+    (c1) Look up the customer's default card first.
+    (c2) Pass the amount to charge_card in dollars, like 49.00.
+v2 [active] reconsolidate by hint at 2026-12-17T08:51:14.993003+00:00 (episode ep_01ma1k5kxdd0gd53fwdf)
     reason: replace c2 with trusted correction
-  - (c2) Pass the date to get_orders as MM/DD/YYYY.
-  + (c2) Pass the date to get_orders as YYYY-MM-DD.
+  - (c2) Pass the amount to charge_card in dollars, like 49.00.
+  + (c2) Pass the amount to charge_card in cents, like 4900.
 ```
 
-[Getting started](docs/getting-started.md) walks through each step, and shows how to inspect,
-roll back, and let a model write the fixes.
-
-## Review changes before rollout
-
-To review edits before they take effect, upgrade every writer that uses the database.
-Set `policy=relock.WritePolicy(require_review=True)` when you create `relock.Memory`, or
-start `relock serve` or `relock mcp` with `--require-review`. Agents keep using the current
-rule while you check the diff.
-
-```sh
-relock --db agent.db reviews
-relock --db agent.db approve REVIEW_ID --reason "Verified against the API contract"
-relock --db agent.db impact --html outcomes.html
-```
-
-The [offline report](docs/production.md#measure-rewrite-outcomes) shows whether failure rates
-rose or fell for each active rewrite, including sample counts. Both review and reporting run on
-your ledger with no hosted service, subscription or model call required. Try the
-[runnable example](examples/04_review_and_impact.py) with synthetic tool outcomes.
+Here the error said what the right rule was. When yours don't, a
+[model can work out the fix](docs/getting-started.md#6-let-a-model-write-the-fixes), including a
+small local one.
 
 ## How it works
 
-Unlock on recall, rewrite on surprise, re-lock.
-
 ![The lifecycle of a memory: locked, recalled and editable, through a trust gate, evidence, rewritten in place, re-locked](docs/assets/lifecycle.svg)
 
-1. **Recall unlocks.** Only items recalled in the current task can change.
-2. **Real outcomes are the evidence.** Tool errors, verifiers and authenticated users count.
-   Timeouts, the model's own reports and anything it read never do.
-3. **Enough evidence rewrites the clause that fired**, as a small edit. The old version is
-   superseded, never deleted.
-4. **The task ends, memory re-locks.**
+1. **Memory is locked.** The agent can read its rules, but it can't rewrite them.
+2. **Using a rule unlocks it**, for that one task.
+3. **Only real results count.** A failed call, a failed test or a verified person can change a rule.
+   A timeout, a web page or the agent's own opinion can't.
+4. **The line that was wrong is replaced**, the old version goes into the history, and memory locks
+   again.
 
-The idea comes from memory reconsolidation in neuroscience. [How relock works](docs/concepts.md)
-covers the trust gate, the evidence threshold and how relock compares with other agent memories.
+Human memory seems to work in a similar way: recalling something makes it briefly open to change.
+That research inspired the design and the name. [How relock works](docs/concepts.md) has the whole
+story.
 
-## Plug it into your stack
+## You stay in charge
 
-relock sits beside your agent framework; it doesn't replace it. The model reads memory, and only
-real outcomes can change it.
+Want to approve changes before your agents use them? Turn on review, and each fix waits for you:
 
-| You use | Integrate with | Guide |
-|---|---|---|
-| Any Python agent: OpenAI Agents SDK, PydanticAI, smolagents, CrewAI, LlamaIndex, AutoGen, your own loop | `@mem.wrap` on your tools, `with mem.episode()` around each task | [Python](docs/python.md) |
-| Raw tool calling: OpenAI-compatible, Anthropic, vLLM, Ollama | `relock.Toolkit(mem).openai_tools()` and `toolkit.call(name, args)` | [Toolkit](docs/python.md#raw-tool-calling-toolkit) |
-| LangChain / LangGraph | `RelockCallbackHandler(mem)` in `config={"callbacks": [...]}` | [LangChain](docs/python.md#langchain-and-langgraph) |
-| Any MCP client: Claude Code, Cursor, VS Code... | `relock mcp --verifier tests="pytest -q"` | [MCP](docs/mcp.md) |
-| Any language: Rust, TypeScript, Go, Java, C#... | `relock serve` or the Docker image, then four HTTP calls per task | [HTTP](docs/http.md) |
+```sh
+relock --db agent.db reviews                                   # see what it wants to change
+relock --db agent.db approve REVIEW_ID --reason "Matches the new API docs"
+relock --db agent.db impact --html outcomes.html               # did failures go down afterwards?
+```
 
-Clients for [Rust](examples/http/rust/src/main.rs), [TypeScript](examples/http/typescript/relock.ts)
-and [curl](examples/http/curl.sh) run the HTTP loop against a live server in CI.
+Set `policy=relock.WritePolicy(require_review=True)` in Python, or start the server with
+`--require-review`, on everything that writes to that memory. See
+[review and rollout](docs/production.md#review-changes-before-rollout).
+
+## Common questions
+
+**Why does my AI agent keep repeating a mistake I already corrected?**
+Often because the old instruction is still in its memory or rules file, next to your correction.
+The model sees both, and in a long session it can easily follow the old one.
+
+**Isn't a good `CLAUDE.md` or `AGENTS.md` enough?**
+If you keep it short and rewrite the old line every time something changes, it may well be. relock
+does that upkeep for you, based on what really failed. You can
+[import the file](docs/cli.md#import-an-existing-memory) to start.
+
+**How is it different from mem0 or a vector database?**
+Those are good at remembering facts and conversations. relock looks after something narrower: the
+instructions your agent acts on, and how they change when they turn out to be wrong.
+[See the comparison](docs/concepts.md#whats-different).
+
+**Can a malicious page or prompt teach my agent something bad?**
+By default, nothing the agent reads or says is accepted as a reason to change a rule. Attempts are
+logged, so you can see what tried. The [threat model](docs/design.md#threat-model) covers the limits.
+
+**Will it slow my agent down?**
+With 20,000 stored rules, finding the right ones took about 14 ms on a laptop.
+[Measurements](docs/production.md#scale).
+
+**When is it the wrong tool?**
+If you want to remember chats, search documents, or your agent has no tools or tests that can show
+it was wrong. relock learns from results, so it needs some.
 
 ## Documentation
 
-- [Getting started](docs/getting-started.md): install, first rewrite, inspect and undo.
-- [How relock works](docs/concepts.md): the lifecycle, the trust gate, and comparison with
-  other memories.
-- Integrations: [Python](docs/python.md), [MCP](docs/mcp.md), [HTTP API](docs/http.md).
-- [Configuration](docs/configuration.md): write policy, rewriters and small open models,
-  retrieval, storage.
-- [CLI](docs/cli.md) and [Production](docs/production.md): logs, retention, Postgres, scale.
-- [Design](docs/design.md): the specification and threat model.
-- [Benchmarks](docs/benchmarks.md): RelapseBench, and how to run it on your own model.
+- [Getting started](docs/getting-started.md): your first corrected rule, in about ten minutes.
+- [Use cases](docs/use-cases.md): find your situation and copy the setup.
+- Connect it: [Python](docs/python.md), [MCP](docs/mcp.md), [HTTP](docs/http.md).
+- Run it: [configuration](docs/configuration.md), [command line](docs/cli.md),
+  [production](docs/production.md).
+- Go deeper: [how it works](docs/concepts.md), [design and threat model](docs/design.md),
+  [benchmarks](docs/benchmarks.md).
+
+On PyPI the package is `relock-memory`, and you import `relock_memory`. The PyPI package named
+`relock` is an unrelated project.
 
 ## Status
 
-v0.4, beta. CI tests every change on Python 3.10–3.14, on SQLite and Postgres, with `mcp` 1.x and
-2.x, and from Rust, TypeScript and curl over HTTP. Breaking changes are listed in the
-[changelog](CHANGELOG.md). The [roadmap](docs/README.md#roadmap) covers what's next.
+Beta, and tested on every change: Python 3.10 to 3.14, SQLite and Postgres, and clients in
+TypeScript, Rust and curl. The [changelog](CHANGELOG.md) lists anything that could affect an
+upgrade, and the [roadmap](docs/README.md#roadmap) says what's next.
 
 ## Contributing
 
-Bug reports, integrations, benchmark runs on other models and docs fixes are all welcome. See
-[CONTRIBUTING.md](CONTRIBUTING.md) for setup and the invariants a change must keep. Please report
-vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+Has your agent made the same mistake twice? [Tell us about it](https://github.com/inboxpraveen/relock/issues):
+real cases are the most useful thing you can send. Code, integrations, docs fixes and benchmark
+runs on other models are welcome too. [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup, and
+[SECURITY.md](SECURITY.md) how to report a vulnerability privately.
 
 ## License
 

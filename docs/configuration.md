@@ -1,5 +1,8 @@
 # Configuration
 
+The defaults are a good place to start, and they are the ones we tested. Come here when you want relock
+to learn faster or more carefully, let a model write the fixes, or store memory somewhere else.
+
 Everything is set on `Memory`:
 
 ```python
@@ -45,10 +48,12 @@ agent with `mem.episode(task, policy=...)` or `Toolkit(mem, policy=...)`. A sett
 sense, such as a negative threshold, an unknown `rewrite_on` or an unknown source name, raises
 `ValueError` when the policy is built.
 
-On a shared ledger each episode checks pending evidence against its own policy. Only signals
-both policies admit count, at the lower weight. Both must grant authority for a correction to
-skip the threshold. Evidence collected for review cannot trigger automatic writes. Versions
-and counters remain shared. Use separate databases for independent trust domains.
+**Different policies on one database.** If agents with different policies share a database, a piece of
+evidence counts only if both the agent that recorded it and the agent using it would accept it, and
+at the lower of the two weights. The same goes for corrections that skip the threshold. Evidence
+collected for review never triggers an automatic change. Rules and their counters are shared by
+everyone, so if one group of agents shouldn't be able to influence another, give them separate
+databases.
 See [review changes before rollout](production.md#review-changes-before-rollout).
 
 **Evidence and weights.** A failure counts with weight `source_weight * class_weight`. Tools and

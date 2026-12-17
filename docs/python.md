@@ -1,8 +1,8 @@
 # Using relock from Python
 
-relock sits beside your agent framework rather than replacing it. Your agent keeps its model, its
-tools and its loop. relock adds two things: memory recalled into the prompt, and the real outcome
-of each tool call, which is what memory learns from.
+You keep your agent as it is: same framework, same model, same tools. relock adds two things around
+it. Before a task, it puts the rules that matter into the prompt. After each tool call, it sees
+whether the call worked, and that is what it learns from.
 
 ![Where relock sits: beside your agent. Recall feeds the prompt; real tool outcomes pass a trust gate; trusted evidence rewrites the clause that fired; every version is stored](assets/architecture.svg)
 

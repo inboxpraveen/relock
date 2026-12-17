@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Documentation: a rewritten README and first pages that start from the problem, and a new
+  [use cases](docs/use-cases.md) page.
+- The MCP guide now says that a verifier alone doesn't change a rule: name a model with
+  `--llm-base-url` and `--llm-model` to write the fix, or edit the rule yourself. The example setups
+  include one.
+
 ## 0.5.0 - 2026-12-17
 
 ### Bring in an existing memory
