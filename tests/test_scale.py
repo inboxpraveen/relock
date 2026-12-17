@@ -400,3 +400,59 @@ def test_the_http_server_queues_a_burst_of_connections(mem):
         server.shutdown()
         server.server_close()
         svc.close_all()
+
+
+# ---------------------------------------------------------------------- embeddings
+def _vector(text):
+    return [1.0 + text.count("a"), 1.0 + text.count("b"), 1.0]
+
+
+def test_items_are_embedded_in_batches_and_a_failure_keeps_earlier_ones():
+    items = _items([f"a{'b' * i}" for i in range(10)])
+    sizes, broken = [], [True]
+
+    def embed(texts):
+        sizes.append(len(texts))
+        if broken[0] and len(sizes) == 4:
+            raise ConnectionError("down")
+        return [_vector(t) for t in texts]
+    r = rl.EmbeddingRetriever(embed, batch_size=3)
+    with pytest.raises(ConnectionError):
+        r.rank("a", items, 2)
+    assert sizes == [1, 3, 3, 3]
+    broken[0] = False
+    sizes.clear()
+    assert len(r.rank("a", items, 2)) == 2
+    assert sizes == [1, 3, 1]  # the query and the four items still missing
+
+
+def test_recall_survives_an_embedding_outage(store, caplog):
+    up = [True]
+
+    def embed(texts):
+        if not up[0]:
+            raise ConnectionError("embeddings are down")
+        return [_vector(t) for t in texts]
+    m = rl.Memory(store, embed=embed)
+    m.add("Orders", ["fetch by date"], key="o")
+    assert m.search("date")
+    up[0] = False
+    for _ in range(3):
+        assert m.search("date")[0].item.key == "o"
+    assert caplog.text.count("embeddings are down") == 1
+    both = rl.HybridRetriever(rl.EmbeddingRetriever(embed))
+    with pytest.raises(ConnectionError):
+        both.rank("date", m._active_items(), 1)
+
+
+def test_vectors_of_different_models_are_refused():
+    item, = _items(["x"])
+    r = rl.EmbeddingRetriever(lambda texts: [[1.0] * (2 if texts == ["q"] else 3) for _ in texts])
+    with pytest.raises(ValueError, match="dimensions"):
+        r.rank("q", [item], 1)
+
+
+def test_hybrid_search_returns_as_many_items_as_asked_for(store):
+    m = rl.Memory(store, embed=lambda texts: [_vector(t) for t in texts])
+    m.add_many([{"title": f"T{i}", "clauses": ["same words"]} for i in range(70)])
+    assert len(m.search("same", k=60)) == 60

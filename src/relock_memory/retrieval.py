@@ -15,15 +15,19 @@ filters and falls back to passing the filtered list to other retrievers.
 from __future__ import annotations
 
 import heapq
+import logging
 import math
 import sys
 import threading
+from array import array
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 from ._util import tokenize
 from .types import Item
+
+log = logging.getLogger("relock_memory")
 
 EmbedFn = Callable[[list[str]], list[list[float]]]
 
@@ -223,36 +227,52 @@ class BM25Retriever:
             return [(self._docs[item_id], s) for item_id, s in top]
 
 
+def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+_dot = getattr(math, "sumprod", _dot)  # Python 3.12+: several times faster
+
+
 class EmbeddingRetriever:
     """Cosine similarity with any ``embed(list[str]) -> list[vector]`` function.
 
     Vectors are cached per ``(item_id, version)`` in-process, so each version is
-    embedded once; vectors of versions no longer active are dropped. Scoring is
+    embedded once; vectors of versions no longer active are dropped. Items are embedded at
+    most ``batch_size`` at a time, and a failed request loses only its own batch. Scoring is
     pure Python, which suits up to a few thousand items: beyond that, plug in a
     :class:`Retriever` backed by a vector index (pgvector, FAISS, a vector DB).
     """
 
     supports_candidates = True
 
-    def __init__(self, embed: EmbedFn, min_score: float = 0.0) -> None:
+    def __init__(self, embed: EmbedFn, min_score: float = 0.0, *, batch_size: int = 256) -> None:
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
         self.embed = embed
         self.min_score = min_score
-        self._cache: dict[tuple[str, int], tuple[list[float], float]] = {}  # -> (vector, norm)
+        self.batch_size = batch_size
+        self._cache: dict[tuple[str, int], tuple[array[float], float]] = {}  # -> (vector, norm)
         self._lock = threading.Lock()
 
-    def _vectors(self, items: Sequence[Item], *, prune: bool) -> list[tuple[list[float], float]]:
+    def _vectors(self, items: Sequence[Item], *, prune: bool) -> list[tuple[array[float], float]]:
         keys = [(i.id, i.version) for i in items]
         with self._lock:
             # Another query can prune the shared cache while this one waits on embed().
             local = {key: self._cache[key] for key in keys if key in self._cache}
         missing = [i for i in items if (i.id, i.version) not in local]
-        if missing:  # embed outside the lock: it is usually a network call
-            vecs = list(self.embed([i.search_text() for i in missing]))
-            if len(vecs) != len(missing):
-                raise ValueError(f"embed returned {len(vecs)} vectors for {len(missing)} items")
-            for i, v in zip(missing, vecs):
-                vec = list(v)
-                local[(i.id, i.version)] = (vec, math.sqrt(sum(x * x for x in vec)))
+        for at in range(0, len(missing), self.batch_size):  # outside the lock: usually a network call
+            batch = missing[at:at + self.batch_size]
+            vecs = list(self.embed([i.search_text() for i in batch]))
+            if len(vecs) != len(batch):
+                raise ValueError(f"embed returned {len(vecs)} vectors for {len(batch)} items")
+            done = {}
+            for i, v in zip(batch, vecs):
+                vec = array("d", v)  # a quarter of a list's memory
+                done[(i.id, i.version)] = (vec, math.sqrt(_dot(vec, vec)))
+            local.update(done)
+            with self._lock:
+                self._cache.update(done)
         with self._lock:
             if prune:
                 self._cache = local
@@ -260,31 +280,30 @@ class EmbeddingRetriever:
                 self._cache.update(local)
         return [local[key] for key in keys]
 
-    @staticmethod
-    def _cos(a: Sequence[float], b: Sequence[float]) -> float:
-        dot = sum(x * y for x, y in zip(a, b))
-        na = math.sqrt(sum(x * x for x in a))
-        nb = math.sqrt(sum(y * y for y in b))
-        return dot / (na * nb) if na and nb else 0.0
-
     def rank(self, query: str, items: Sequence[Item], k: int, *,
              candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
         pool = list(items) if candidates is None else [i for i in items if i.id in candidates]
         if not pool:
             return []
-        qv = self.embed([query])[0]
-        nq = math.sqrt(sum(x * x for x in qv))
+        qv = array("d", self.embed([query])[0])
+        nq = math.sqrt(_dot(qv, qv))
         scored = []
         for item, (vec, nv) in zip(pool, self._vectors(pool, prune=candidates is None)):
-            dot = sum(x * y for x, y in zip(qv, vec))
-            scored.append((item, dot / (nq * nv) if nq and nv else 0.0))
+            if len(vec) != len(qv):
+                raise ValueError(f"embed returned {len(qv)} dimensions for the query but {len(vec)} for {item.ref}; "
+                                 "use one model for both")
+            scored.append((item, _dot(qv, vec) / (nq * nv) if nq and nv else 0.0))
         scored = [x for x in scored if x[1] > self.min_score]
         scored.sort(key=lambda x: (-x[1], x[0].id))
         return scored[:k]
 
 
 class HybridRetriever:
-    """Reciprocal-rank fusion of several retrievers (BM25 + embeddings by default)."""
+    """Reciprocal-rank fusion of several retrievers (BM25 + embeddings by default).
+
+    A retriever that raises, such as embeddings during an outage, is logged and left out of that
+    query, so recall keeps working on the others. Only when all of them fail does it raise.
+    """
 
     supports_candidates = True
 
@@ -294,21 +313,38 @@ class HybridRetriever:
         self.retrievers = retrievers
         self.rrf_k = rrf_k
         self.depth = depth
+        self._failures: Counter[int] = Counter()
+
+    def _failed(self, n: int, error: Exception) -> None:
+        self._failures[n] += 1
+        if self._failures[n] % 100 == 1:
+            log.warning("relock: %s failed (%s: %s); this recall used the other retrievers. %d failure(s) so far, "
+                        "logged every 100th.", type(self.retrievers[n]).__name__, type(error).__name__, error,
+                        self._failures[n])
 
     def rank(self, query: str, items: Sequence[Item], k: int, *,
              candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
         fused: dict[str, float] = {}
         by_id: dict[str, Item] = {}
         subset: list[Item] | None = None
-        for r in self.retrievers:
-            if candidates is None:
-                ranked = r.rank(query, items, self.depth)
-            elif getattr(r, "supports_candidates", False):
-                ranked = r.rank(query, items, self.depth, candidates=candidates)  # type: ignore[call-arg]
-            else:
-                if subset is None:
-                    subset = [i for i in items if i.id in candidates]
-                ranked = r.rank(query, subset, self.depth)
+        failed = 0
+        depth = max(self.depth, k)
+        for n, r in enumerate(self.retrievers):
+            try:
+                if candidates is None:
+                    ranked = r.rank(query, items, depth)
+                elif getattr(r, "supports_candidates", False):
+                    ranked = r.rank(query, items, depth, candidates=candidates)  # type: ignore[call-arg]
+                else:
+                    if subset is None:
+                        subset = [i for i in items if i.id in candidates]
+                    ranked = r.rank(query, subset, depth)
+            except Exception as e:
+                failed += 1
+                if failed == len(self.retrievers):
+                    raise
+                self._failed(n, e)
+                continue
             for rank, (item, _score) in enumerate(ranked):
                 fused[item.id] = fused.get(item.id, 0.0) + 1.0 / (self.rrf_k + rank + 1)
                 by_id[item.id] = item
