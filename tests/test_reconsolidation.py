@@ -304,7 +304,8 @@ def test_one_rewrite_per_item_per_episode(store, orders):
     with mem.episode("t") as ep:
         ep.recall("fetch orders")
         assert fail_once(ep, item).verdict is Verdict.REWRITTEN
-        assert fail_once(ep, item).verdict is Verdict.PENDING  # no oscillation within one window
+        assert fail_once(ep, item).verdict is Verdict.CONFLICT  # still acting on v1: says nothing about v2
+        assert fail_once(ep, ep.get(item)).verdict is Verdict.PENDING  # no oscillation within one window
     assert mem.get(item.key).version == 2
 
 

@@ -20,7 +20,7 @@ network transport, every connected client shares that episode.
 
 from __future__ import annotations
 
-import json
+import hashlib
 import logging
 import os
 import re
@@ -34,7 +34,7 @@ from ..memory import Memory
 from ..policy import WritePolicy
 from ..signals import ErrorClass, Signal, Source
 from ..types import RelockError
-from .toolkit import Toolkit, _message
+from .toolkit import Toolkit, _message, outcome_json
 
 log = logging.getLogger("relock.mcp")
 
@@ -155,6 +155,40 @@ def _missing_program(command: str, cwd: str | None) -> str | None:
     return None if shutil.which(path) else program
 
 
+def workspace_state(cwd: str | None = None) -> str | None:
+    """Fingerprint of the files in a git work tree, or ``None`` when that can't be told.
+
+    It answers one question: when a check fails and later passes in the same task, did somebody
+    change the code in between, or is the check flaky?
+    """
+    git = shutil.which("git")
+    if git is None:
+        return None
+    root = cwd or os.getcwd()
+    try:
+        # Without optional locks: this must never get in the way of a git command someone is running.
+        out = [subprocess.run([git, "--no-optional-locks", "-C", root, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=10, check=True).stdout
+               for args in (("rev-parse", "--show-toplevel", "HEAD^{tree}"),
+                            ("status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"))]
+    except (OSError, subprocess.SubprocessError):  # not a work tree, no commit yet, or too slow
+        return None
+    top = out[0].decode("utf-8", "surrogateescape").splitlines()[0]
+    digest = hashlib.sha256(b"\0".join(out))
+    for entry in out[1].split(b"\0"):
+        path = os.path.join(top, entry[3:].decode("utf-8", "surrogateescape"))
+        try:
+            stat = os.stat(path)
+            if stat.st_size > 1 << 20:
+                digest.update(f"{stat.st_size} {stat.st_mtime_ns}".encode())
+            elif os.path.isfile(path):
+                with open(path, "rb") as f:
+                    digest.update(hashlib.sha256(f.read()).digest())
+        except OSError:  # deleted: its status line already says so
+            pass
+    return digest.hexdigest()
+
+
 def build_server(
     memory: Memory,
     *,
@@ -226,7 +260,10 @@ def build_server(
             ep._expectation(expectation_id)  # open in this episode? (a lookup: observes nothing)
         except (RelockError, KeyError) as e:
             return f"error: {_message(e)}"  # don't run a whole suite for an id it can't resolve
+        state = workspace_state(verifier_cwd)
         signal = run_verifier(verifiers[verifier], timeout=verifier_timeout, cwd=verifier_cwd)
+        if not signal.passed:  # as the run left it: some checks write reports or caches
+            state = workspace_state(verifier_cwd)
         signal = signal.with_(data={**signal.data, "verifier": verifier})
         if not trust_verifier_output:
             signal = signal.with_(detail_trusted=False)
@@ -239,12 +276,11 @@ def build_server(
         if correction_used:
             signal = signal.with_(correction=correction, data={**signal.data, "correction_by": "agent"})
         try:
-            obs = ep.observe(expectation_id, signal=signal)
+            obs = ep.observe(expectation_id, signal=signal, **({} if state is None else {"args": state}))
+            return outcome_json(ep, obs, verifier=verifier, passed=signal.passed, output=signal.message[-600:],
+                                correction_used=correction_used)
         except (RelockError, ValueError, KeyError) as e:
             return f"error: {_message(e)}"
-        return json.dumps({"verifier": verifier, "passed": signal.passed, "matched": obs.matched,
-                           **obs.decision.to_dict(), "output": signal.message[-600:],
-                           "correction_used": correction_used})
 
     if allow_teach:
         @server.tool(name="relock_teach", description="Save a new procedure (title plus one clause per step).")

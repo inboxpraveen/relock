@@ -45,6 +45,7 @@ from ..types import (
     NotFoundError,
     NotLabileError,
     Observation,
+    Recall,
     RelockError,
     StoreError,
     Verdict,
@@ -201,10 +202,15 @@ class Service:
         budget = _opt_int(body, "budget_tokens")
 
         def run(ep: Episode) -> dict[str, Any]:
-            rec = ep.recall(query, k=k)
-            return {"context": rec.render(budget_tokens=budget),
-                    "items": [{**item_json(h.item), "score": round(h.score, 6), "rank": h.rank} for h in rec]}
+            return recall_json(ep.recall(query, k=k), budget)
         return self.with_episode(eid, run)
+
+    def refresh(self, eid: str, body: dict[str, Any]) -> dict[str, Any]:
+        budget = _opt_int(body, "budget_tokens")
+        return self.with_episode(eid, lambda ep: recall_json(ep.refresh(), budget))
+
+    def attention(self) -> dict[str, Any]:
+        return {"items": self.memory.attention()}
 
     def use(self, eid: str, body: dict[str, Any]) -> dict[str, Any]:
         ref = _str(body, "item")
@@ -218,10 +224,11 @@ class Service:
 
     def observe(self, eid: str, body: dict[str, Any]) -> dict[str, Any]:
         exp_id, signal = _str(body, "expectation_id"), signal_from(body)
+        args = {"args": body["args"]} if body.get("args") is not None else {}
 
         def run(ep: Episode) -> Observation:
             try:
-                return ep.observe(exp_id, signal=signal)
+                return ep.observe(exp_id, signal=signal, **args)
             except (NotFoundError, NotLabileError, EpisodeClosedError, ConflictError, StoreError):
                 raise  # mapped by the handler (a conflict or store error may follow the resolve)
             except RelockError:
@@ -243,7 +250,8 @@ class Service:
         tool, signal = _str(body, "tool"), signal_from(body)
         items = _str_list(body, "items", required=False) or None
         result = body.get("result")
-        obs = self.with_episode(eid, lambda ep: ep.tool_result(tool, result, signal=signal, items=items))
+        args = {"args": body["args"]} if body.get("args") is not None else {}
+        obs = self.with_episode(eid, lambda ep: ep.tool_result(tool, result, signal=signal, items=items, **args))
         return {"observations": [obs_json(o) for o in obs]}
 
     def correct(self, eid: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -276,6 +284,13 @@ def item_json(item: Item) -> dict[str, Any]:
             "confirmations", "failures", "change_kind", "reason", "author", "created_at", "archived")
     d = item.to_dict()
     return {"ref": item.ref, **{k: d[k] for k in keep}}
+
+
+def recall_json(rec: Recall, budget_tokens: int | None) -> dict[str, Any]:
+    context = rec.render(budget_tokens=budget_tokens)
+    shown = rec.last_rendered
+    return {"context": context, "items": [{**item_json(h.item), "score": round(h.score, 6), "rank": h.rank,
+                                           "in_context": n < shown} for n, h in enumerate(rec)]}
 
 
 def obs_json(obs: Observation) -> dict[str, Any]:
@@ -421,8 +436,10 @@ def _routes(svc: Service) -> list[tuple[str, re.Pattern[str], Callable[..., Any]
                                                                (q.get("after") or [None])[0])),
         ("GET", rf"/v1/items/{_REF}/history", lambda m, b, q: svc.history(unquote(m["ref"]))),
         ("GET", rf"/v1/items/{_REF}", lambda m, b, q: svc.get_item(unquote(m["ref"]), _version(q))),
+        ("GET", r"/v1/attention", lambda m, b, q: svc.attention()),
         ("POST", r"/v1/episodes", lambda m, b, q: (201, svc.begin(b))),
         ("POST", rf"/v1/episodes/{_ID}/recall", lambda m, b, q: svc.recall(m["eid"], b)),
+        ("POST", rf"/v1/episodes/{_ID}/refresh", lambda m, b, q: svc.refresh(m["eid"], b)),
         ("POST", rf"/v1/episodes/{_ID}/use", lambda m, b, q: svc.use(m["eid"], b)),
         ("POST", rf"/v1/episodes/{_ID}/expect", lambda m, b, q: (201, svc.expect(m["eid"], b))),
         ("POST", rf"/v1/episodes/{_ID}/observe", lambda m, b, q: svc.observe(m["eid"], b)),
@@ -769,6 +786,9 @@ def openapi() -> dict[str, Any]:
                                       "environment are logged but never rewrite memory (by default)."},
             "error": {"oneOf": [S, ref("ErrorDetail")]},
             "verifier": {**S, "description": "Verifier name. Only with source=verifier; a 400 otherwise."},
+            "args": {"description": "The call's arguments, any JSON. Send them: they tell a failure that went away by "
+                                    "itself (the same call works later) from one the agent worked around (it changed "
+                                    "the call). Compared within the episode only; never stored."},
         },
     }
     return {
@@ -801,7 +821,9 @@ def openapi() -> dict[str, Any]:
                     "created_at": S, "archived": {"type": "boolean"}}},
                 "Hit": {"allOf": [ref("Item"), {"type": "object", "properties": {
                     "score": {"type": "number", "description": "Retrieval score; higher is more relevant."},
-                    "rank": {"type": "integer", "minimum": 0, "description": "Position in this recall, from 0."}}}]},
+                    "rank": {"type": "integer", "minimum": 0, "description": "Position in this recall, from 0."},
+                    "in_context": {"type": "boolean", "description": "Whether `context` includes it. An item that "
+                                   "budget_tokens cut off gets no tool outcomes."}}}]},
                 "ErrorDetail": {"type": "object", "properties": {
                     "message": S,
                     "correction": {**S, "description": "The rule that would have been right, e.g. "
@@ -866,6 +888,16 @@ def openapi() -> dict[str, Any]:
             "/v1/items/{ref}/history": {"get": {"summary": "All versions, oldest first", "parameters": iref,
                                                 "responses": ok({"type": "object", "properties": {
                                                     "versions": {"type": "array", "items": ref("Item")}}})}},
+            "/v1/attention": {"get": {
+                "summary": "Items that keep failing: stuck ones first, then fixes waiting for review",
+                "responses": ok({"type": "object", "properties": {"items": {"type": "array", "items": {
+                    "type": "object", "properties": {
+                        "item": S, "item_id": S, "title": S, "version": {"type": "integer"},
+                        "state": {"type": "string", "enum": ["stuck", "review", "watching"]},
+                        "failures": {"type": "integer"}, "evidence": {"type": "number"},
+                        "required": {"type": "number"}, "since": S, "last_at": S,
+                        "tool": {"type": ["string", "null"]}, "last_error": {"type": ["string", "null"]},
+                        "next": {**S, "description": "What to do about it."}}}}}})}},
             "/v1/episodes": {"post": {"summary": "Open an episode (a reconsolidation window)", "requestBody": body(
                 {"type": "object", "properties": {"task": S, "meta": {"type": "object"}}}),
                 "responses": ok({"type": "object", "properties": {"episode_id": S}}, "201", "Created")}},
@@ -877,6 +909,14 @@ def openapi() -> dict[str, Any]:
                 "responses": ok({"type": "object", "properties": {
                     "context": {**S, "description": "Prompt block to give the model."},
                     "items": {"type": "array", "items": ref("Hit")}}})}},
+            "/v1/episodes/{episode_id}/refresh": {"post": {
+                "summary": "Recalled items that changed since they were shown (for long tasks)",
+                "description": "Call it between steps. If `context` isn't empty, add it to the prompt: it replaces the "
+                               "versions recalled earlier in this episode.",
+                "parameters": eid, "requestBody": body({"type": "object", "properties": {
+                    "budget_tokens": {"type": "integer", "minimum": 1}}}),
+                "responses": ok({"type": "object", "properties": {
+                    "context": S, "items": {"type": "array", "items": ref("Hit")}}})}},
             "/v1/episodes/{episode_id}/use": {"post": {
                 "summary": "Load an item by key (also makes it editable)", "parameters": eid,
                 "requestBody": body({"type": "object", "required": ["item"], "properties": {"item": S}}),

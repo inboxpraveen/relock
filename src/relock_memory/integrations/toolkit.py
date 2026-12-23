@@ -25,7 +25,7 @@ from ..episode import Episode
 from ..memory import Memory
 from ..policy import WritePolicy
 from ..signals import ErrorClass, Signal
-from ..types import RelockError
+from ..types import Observation, RelockError
 
 # The words report_outcome accepts. Others are refused rather than guessed: reading "held" or
 # "yes" as a failure (as relock < 0.3.1 did) records a false report.
@@ -40,6 +40,15 @@ class _BadArgument(ValueError):
 def _message(e: BaseException) -> str:
     """An exception's message. ``str()`` of a KeyError (so of NotFoundError) adds repr quotes."""
     return e.args[0] if e.args and isinstance(e.args[0], str) else str(e)
+
+
+def outcome_json(ep: Episode, obs: Observation, **extra: Any) -> str:
+    """What the model is told about an outcome. If its procedure was just rewritten, that includes the
+    new version, which it follows from here on."""
+    out = {**extra, "matched": obs.matched, **obs.decision.to_dict()}
+    if obs.wrote and obs.decision.item_id and not ep.closed:
+        out["updated_procedure"] = ep.get(obs.decision.item_id).render()
+    return json.dumps(out)
 
 
 def _text(name: str, value: Any, *, required: bool = False, default: str | None = None) -> str | None:
@@ -220,10 +229,10 @@ class Toolkit:
             cls = ErrorClass.UNKNOWN
         signal = Signal.agent_report(_OUTCOMES[word], details, correction=correction or None, error_class=cls)
         try:
-            obs = self.episode().observe(expectation_id, signal=signal)
+            ep = self.episode()
+            return outcome_json(ep, ep.observe(expectation_id, signal=signal))
         except (RelockError, ValueError, KeyError) as e:
             return f"error: {_message(e)}"
-        return json.dumps({"matched": obs.matched, **obs.decision.to_dict()})
 
     def teach_memory(self, title: str, clauses: list[str], key: str | None = None,
                      tools: list[str] | None = None) -> str:

@@ -1,10 +1,12 @@
 """LangChain / LangGraph adapter (``pip install relock-memory[langchain]``).
 
-Two pieces:
+Three pieces:
 
 * :class:`RelockCallbackHandler` - zero-touch: add it to ``callbacks`` and every
   tool run inside an open episode resolves the expectations of the recalled
   items that govern that tool (trusted tool outcomes, no tool changes needed).
+* :class:`AsyncRelockCallbackHandler` - the same for ``ainvoke`` / ``astream``: the event
+  loop never waits for relock's database, or for a model that writes a fix.
 * :func:`langchain_tools` - ``recall_memory`` / ``state_expectation`` as
   ``StructuredTool`` objects for a LangGraph ``create_react_agent`` or ``ToolNode``.
 """
@@ -17,7 +19,7 @@ from typing import Any
 from uuid import UUID
 
 try:
-    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
     from langchain_core.tools import StructuredTool
 except ImportError as e:  # pragma: no cover - depends on environment
     raise ImportError("the LangChain adapter needs langchain-core: pip install 'relock-memory[langchain]'") from e
@@ -29,17 +31,8 @@ from .toolkit import Toolkit
 log = logging.getLogger("relock_memory")
 
 
-class RelockCallbackHandler(BaseCallbackHandler):
-    """Feeds real tool outcomes into the active relock episode.
-
-    LangChain calls ``on_tool_error`` when a tool raises (including inside
-    LangGraph's ``ToolNode``, which catches the error afterwards). Tools that
-    *return* error strings instead are seen as successes unless their output is
-    a ``ToolMessage`` with ``status="error"``.
-
-    A tool that is also wrapped with ``@mem.wrap`` is recorded once, by this handler.
-    LangGraph interrupts and cancellations are not outcomes and are never recorded.
-    """
+class _Recorder:
+    """What both handlers share: from a tool run's start and end to an outcome in the episode."""
 
     raise_error = False
     run_inline = True
@@ -48,11 +41,10 @@ class RelockCallbackHandler(BaseCallbackHandler):
         super().__init__()
         self.memory = memory
         self.ignore = set(ignore or ()) | {"recall_memory", "state_expectation", "report_outcome", "teach_memory"}
-        self._runs: dict[UUID, tuple[Any, list[Any], str]] = {}
+        self._runs: dict[UUID, tuple[Any, list[Any], str, Any]] = {}
         self._lock = threading.Lock()
 
-    def on_tool_start(self, serialized: dict[str, Any] | None, input_str: str, *, run_id: UUID,
-                      **kwargs: Any) -> None:
+    def _start(self, serialized: dict[str, Any] | None, input_str: str, run_id: UUID, kwargs: dict[str, Any]) -> None:
         name = (serialized or {}).get("name") or kwargs.get("name") or ""
         if not name or name in self.ignore:
             return
@@ -66,37 +58,69 @@ class RelockCallbackHandler(BaseCallbackHandler):
             return
         if exps:
             ep._claim_tool(name)  # a @mem.wrap inside this tool leaves the recording to us
+            args = kwargs.get("inputs")
             with self._lock:
-                self._runs[run_id] = (ep, exps, name)
+                self._runs[run_id] = (ep, exps, name, input_str if args is None else args)
 
-    def _finish(self, run_id: UUID) -> tuple[Any, list[Any]] | None:
+    def _finish(self, run_id: UUID, output: Any = None, error: BaseException | None = None) -> None:
         with self._lock:
             entry = self._runs.pop(run_id, None)
         if entry is None:
-            return None
-        ep, exps, name = entry
+            return
+        ep, exps, name, args = entry
         ep._release_tool(name)
-        return ep, exps
-
-    def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        entry = self._finish(run_id)
-        if entry is None:
-            return
-        ep, exps = entry
-        if getattr(output, "status", None) == "error":
-            ep._observe_quietly(exps, error=f"tool returned an error: {getattr(output, 'content', output)}")
-        else:
-            ep._observe_quietly(exps, result=getattr(output, "content", output))
-
-    def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
-        entry = self._finish(run_id)
-        if entry is None:
-            return
-        ep, exps = entry
         if is_control_flow(error):  # interrupt(), Command(goto=...), cancellation
             ep._release_bindings(exps)
+        elif error is not None:
+            ep._observe_quietly(exps, error=error, args=args)
+        elif getattr(output, "status", None) == "error":
+            ep._observe_quietly(exps, error=f"tool returned an error: {getattr(output, 'content', output)}", args=args)
         else:
-            ep._observe_quietly(exps, error=error)
+            ep._observe_quietly(exps, result=getattr(output, "content", output), args=args)
+
+
+class RelockCallbackHandler(_Recorder, BaseCallbackHandler):
+    """Feeds real tool outcomes into the active relock episode.
+
+    LangChain calls ``on_tool_error`` when a tool raises (including inside
+    LangGraph's ``ToolNode``, which catches the error afterwards), and a ``ToolMessage``
+    with ``status="error"`` counts as a failure. A tool that *returns* an error string
+    instead counts neither way.
+
+    A tool that is also wrapped with ``@mem.wrap`` is recorded once, by this handler.
+    LangGraph interrupts and cancellations are not outcomes and are never recorded.
+    """
+
+    def on_tool_start(self, serialized: dict[str, Any] | None, input_str: str, *, run_id: UUID,
+                      **kwargs: Any) -> None:
+        self._start(serialized, input_str, run_id, kwargs)
+
+    def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        self._finish(run_id, output)
+
+    def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+        self._finish(run_id, error=error)
+
+
+class AsyncRelockCallbackHandler(_Recorder, AsyncCallbackHandler):
+    """:class:`RelockCallbackHandler` for async graphs (``ainvoke``, ``astream``).
+
+    The sync handler also works there, but runs on the event loop: every other task waits while it
+    writes to the database, or while a model writes a fix.
+    """
+
+    async def on_tool_start(self, serialized: dict[str, Any], input_str: str, *, run_id: UUID,
+                            **kwargs: Any) -> None:
+        await self.memory._in_thread(self._start, serialized, input_str, run_id, kwargs)
+
+    async def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        await self.memory._in_thread(self._finish, run_id, output)
+
+    async def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+        if is_control_flow(error):  # possibly a cancellation: nothing may be awaited
+            self._finish(run_id, error=error)
+        else:
+            await self.memory._in_thread(self._finish, run_id, None, error)
 
 
 def langchain_tools(toolkit: Toolkit) -> list[StructuredTool]:

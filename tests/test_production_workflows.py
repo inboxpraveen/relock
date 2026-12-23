@@ -551,6 +551,8 @@ def test_observation_audit_failure_rolls_back_counts_and_evidence(mem, orders, m
     with mem.episode() as ep:
         ep.use(item)
         ep.check(item, False)
+    with mem.episode() as ep:
+        ep.use(item)
         exp = ep.expect(item)
         signal = rl.Signal.verifier(matched, "outcome")
 

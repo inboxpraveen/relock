@@ -146,6 +146,10 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Position in this recall, from 0."
+              },
+              "in_context": {
+                "type": "boolean",
+                "description": "Whether `context` includes it. An item that budget_tokens cut off gets no tool outcomes."
               }
             }
           }
@@ -223,6 +227,9 @@
           "verifier": {
             "type": "string",
             "description": "Verifier name. Only with source=verifier; a 400 otherwise."
+          },
+          "args": {
+            "description": "The call's arguments, any JSON. Send them: they tell a failure that went away by itself (the same call works later) from one the agent worked around (it changed the call). Compared within the episode only; never stored."
           }
         }
       },
@@ -622,6 +629,94 @@
         }
       }
     },
+    "/v1/attention": {
+      "get": {
+        "summary": "Items that keep failing: stuck ones first, then fixes waiting for review",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "item": {
+                            "type": "string"
+                          },
+                          "item_id": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "version": {
+                            "type": "integer"
+                          },
+                          "state": {
+                            "type": "string",
+                            "enum": [
+                              "stuck",
+                              "review",
+                              "watching"
+                            ]
+                          },
+                          "failures": {
+                            "type": "integer"
+                          },
+                          "evidence": {
+                            "type": "number"
+                          },
+                          "required": {
+                            "type": "number"
+                          },
+                          "since": {
+                            "type": "string"
+                          },
+                          "last_at": {
+                            "type": "string"
+                          },
+                          "tool": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "last_error": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "next": {
+                            "type": "string",
+                            "description": "What to do about it."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/episodes": {
       "post": {
         "summary": "Open an episode (a reconsolidation window)",
@@ -722,6 +817,71 @@
                     "context": {
                       "type": "string",
                       "description": "Prompt block to give the model."
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Hit"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/episodes/{episode_id}/refresh": {
+      "post": {
+        "summary": "Recalled items that changed since they were shown (for long tasks)",
+        "description": "Call it between steps. If `context` isn't empty, add it to the prompt: it replaces the versions recalled earlier in this episode.",
+        "parameters": [
+          {
+            "name": "episode_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "budget_tokens": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "context": {
+                      "type": "string"
                     },
                     "items": {
                       "type": "array",
@@ -929,6 +1089,9 @@
                       "verifier": {
                         "type": "string",
                         "description": "Verifier name. Only with source=verifier; a 400 otherwise."
+                      },
+                      "args": {
+                        "description": "The call's arguments, any JSON. Send them: they tell a failure that went away by itself (the same call works later) from one the agent worked around (it changed the call). Compared within the episode only; never stored."
                       }
                     }
                   },
@@ -1025,6 +1188,9 @@
                       "verifier": {
                         "type": "string",
                         "description": "Verifier name. Only with source=verifier; a 400 otherwise."
+                      },
+                      "args": {
+                        "description": "The call's arguments, any JSON. Send them: they tell a failure that went away by itself (the same call works later) from one the agent worked around (it changed the call). Compared within the episode only; never stored."
                       }
                     }
                   },

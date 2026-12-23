@@ -372,6 +372,7 @@ def test_a_spent_rewrite_budget_is_recorded(mem, orders):
         for _ in range(4):  # 2 errors rewrite to v2; 2 more on v2 would rewrite again, past the budget
             with pytest.raises(rl.ToolError):
                 get_orders("03/14/2026")
+            ep.get("orders.fetch")  # the agent reads the current version before each retry
     deferred = mem.events(type="rewrite_deferred")
     assert deferred and "budget" in deferred[0]["data"]["reason"]
 

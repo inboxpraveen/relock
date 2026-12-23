@@ -12,6 +12,7 @@ from datetime import timedelta
 from typing import Any
 
 from . import __version__
+from ._util import truncate
 from .delta import diff as clause_diff
 from .memory import KEEP_EVENTS, Memory
 from .policy import WritePolicy
@@ -151,6 +152,26 @@ def cmd_history(args: argparse.Namespace, mem: Memory) -> int:
 def cmd_pending(args: argparse.Namespace, mem: Memory) -> int:
     _out(mem.pending(args.ref))
     return 0
+
+
+def cmd_attention(args: argparse.Namespace, mem: Memory) -> int:
+    rows = mem.attention()
+    needed = [r for r in rows if r["state"] != "watching"]
+    if args.json:
+        _out(rows if args.all else needed)
+        return int(args.fail and bool(needed))
+    shown = rows if args.all else needed
+    for r in shown:
+        print(f"{r['state']:<8}  {r['item']} v{r['version']}  {r['title']}")
+        print(f"          failed {r['failures']} time(s) since {r['since'][:19]}, evidence {r['evidence']:g} of "
+              f"{r['required']:.3g} needed")
+        print(f"          last error: {truncate(' '.join(str(r['last_error']).split()), 200)}")
+        print(f"          next: {r['next']}")
+    if not shown:
+        print("nothing needs you")
+    if len(rows) > len(shown):
+        print(f"({len(rows) - len(shown)} more item(s) have failed, but not often enough yet; --all shows them)")
+    return int(args.fail and bool(needed))
 
 
 def cmd_reviews(args: argparse.Namespace, mem: Memory) -> int:
@@ -451,6 +472,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("pending", cmd_pending, "Explain pending evidence vs. the rewrite threshold.")
     sp.add_argument("ref")
     sp.add_argument("--require-review", action="store_true", help="include evidence held for operator review")
+
+    sp = add("attention", cmd_attention, "List the items that keep failing and need you: no fix could be worked "
+                                         "out, or one waits for review.")
+    sp.add_argument("--all", action="store_true", help="include items that have failed, but not often enough yet")
+    sp.add_argument("--fail", action="store_true", help="exit 1 if anything needs you (for cron or CI)")
+    sp.add_argument("--json", action="store_true")
 
     sp = add("reviews", cmd_reviews, "List proposals awaiting review, with clause diffs.")
     sp.add_argument("--json", action="store_true")
