@@ -38,7 +38,7 @@ def _score_everything(r: BM25Retriever, query: str, items, k, candidates=None):
         if candidates is not None and item.id not in candidates:
             continue
         d, score = docs[item.id], 0.0
-        for term, qf in Counter(rl.retrieval.tokenize(query)).items():
+        for term, qf in Counter(rl.retrieval.search_terms(query)).items():
             if d[term]:
                 df = sum(1 for x in docs.values() if x[term])
                 idf = math.log(1 + (len(docs) - df + 0.5) / (df + 0.5))
@@ -66,7 +66,7 @@ def test_a_pasted_document_as_the_query_is_bounded():
     r = BM25Retriever(max_query_terms=8)
     long_query = " ".join(_texts(500, seed=4))
     r.rank("w1", items, 1)
-    terms = r._query_terms(rl.retrieval.Counter(rl.retrieval.tokenize(long_query)), len(items))
+    terms = r._query_terms(rl.retrieval.Counter(rl.retrieval.search_terms(long_query)), len(items))
     assert len(terms) == 8  # the most informative words, however long the text
     assert len(r.rank(long_query, items, 3)) == 3
 

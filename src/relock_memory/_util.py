@@ -141,19 +141,6 @@ def ts(value: Any) -> str | None:
     return str(value)
 
 
-_TOKEN = re.compile(r"[^\W_]+")  # letters and digits in any script; "_" splits, as in get_orders
-
-STOPWORDS = frozenset(
-    """a an and are as at be by for from has have how i in is it its of on or
-    that the this to was were what when where which who will with you your
-    do does should must can""".split()
-)
-
-
-def tokenize(text: str) -> list[str]:
-    return [t for t in _TOKEN.findall(text.lower()) if t not in STOPWORDS]
-
-
 def approx_tokens(text: str) -> int:
     """Cheap token estimate (about 4 characters per token)."""
     return max(1, (len(text) + 3) // 4)

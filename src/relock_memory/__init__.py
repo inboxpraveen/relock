@@ -20,7 +20,7 @@ from .checks import Check
 from .delta import DeltaError, Op
 from .episode import Episode
 from .integrations.toolkit import Toolkit
-from .llm import OpenAICompatible
+from .llm import OpenAICompatible, OpenAICompatibleEmbeddings
 from .memory import Memory
 from .policy import WritePolicy
 from .retrieval import BM25Retriever, EmbeddingRetriever, HybridRetriever, Retriever
@@ -79,6 +79,7 @@ __all__ = [
     "Observation",
     "Op",
     "OpenAICompatible",
+    "OpenAICompatibleEmbeddings",
     "Proposal",
     "Recall",
     "RelockError",

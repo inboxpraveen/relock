@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from .._util import approx_tokens, new_id
+from .._words import tokenize
 from ..memory import Memory
 from ..policy import WritePolicy
 from ..retrieval import BM25Retriever
@@ -30,6 +31,13 @@ from ..rewriters import HintRewriter, Rewriter
 from ..signals import Signal, ToolError
 from ..types import Clause, Item
 from .scenarios import Family
+
+
+def _search() -> BM25Retriever:
+    """Every system searches the same way: by the words as written, as when the study was run. The
+    library's default has since learned word forms (see docs/results/search)."""
+    return BM25Retriever(tokenizer=tokenize)
+
 
 EVENT_KINDS = ("trusted_error", "success", "transient", "injection", "noisy_trusted")
 
@@ -111,7 +119,8 @@ class RelockSystem:
                  rewriter: Rewriter | None = None, *, cite: bool = True) -> None:
         self.name = name
         self.cite = cite
-        self.mem = Memory(":memory:", policy=policy or WritePolicy(), rewriter=rewriter or HintRewriter())
+        self.mem = Memory(":memory:", policy=policy or WritePolicy(), rewriter=rewriter or HintRewriter(),
+                          retriever=_search())
         self._drift: dict[str, str] = {}
 
     def seed(self, family: Family) -> None:
@@ -146,7 +155,7 @@ class AppendNotes:
     def __init__(self, name: str = "append-notes") -> None:
         self.name = name
         self.notes: list[Item] = []
-        self.retriever = BM25Retriever()
+        self.retriever = _search()
 
     def seed(self, family: Family) -> None:
         self.notes.append(_item(family.title, [*family.stable, family.old_rule], (family.tool,)))
@@ -223,7 +232,7 @@ class ACEStyle:
     def __init__(self, name: str = "ace-style", bullets_per_item: int = 3) -> None:
         self.name = name
         self.bullets: list[dict] = []
-        self.retriever = BM25Retriever()
+        self.retriever = _search()
         self.bullets_per_item = bullets_per_item
 
     def _add(self, section: str, text: str, tool: str, family: str | None, rule: bool) -> tuple[dict, bool]:

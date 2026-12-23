@@ -2,8 +2,9 @@
 
 Superseded versions are never candidates, so a corrected instruction and the
 instruction it replaced can never be retrieved together. The default retriever
-is a dependency-free BM25; pass ``embed=`` for hybrid lexical + vector search
-with any embedding function, or implement :class:`Retriever` yourself.
+is a dependency-free BM25, which finds items by the words they share with the query.
+Pass ``embed=``, any embedding function, to also find them by meaning, or implement
+:class:`Retriever` yourself.
 
 Retrievers that set ``supports_candidates = True`` also accept
 ``rank(query, items, k, candidates=ids)``: ``items`` is the full active set (so an
@@ -19,12 +20,13 @@ import logging
 import math
 import sys
 import threading
+import time
 from array import array
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
-from ._util import tokenize
+from ._words import search_terms
 from .types import Item
 
 log = logging.getLogger("relock_memory")
@@ -62,6 +64,10 @@ class Snapshot(tuple[Item, ...]):
 class BM25Retriever:
     """Okapi BM25 over title, key, tags, tools and clause text.
 
+    Forms of an English word match each other ("refunds" finds "refund"), ``getOrders`` finds
+    ``get_orders``, and languages written without spaces are matched by pairs of characters. To split
+    words your own way, pass ``tokenizer``, a function from text to a list of words.
+
     The index is inverted and updated incrementally: each new item version is tokenised once,
     and items that left the set are removed, so a rewrite does not rebuild the index.
 
@@ -74,11 +80,12 @@ class BM25Retriever:
     supports_candidates = True
 
     def __init__(self, k1: float = 1.4, b: float = 0.75, title_boost: int = 2, *,
-                 max_query_terms: int = 64) -> None:
+                 max_query_terms: int = 64, tokenizer: Callable[[str], list[str]] = search_terms) -> None:
         if max_query_terms < 1:
             raise ValueError("max_query_terms must be at least 1")
         self.k1, self.b, self.title_boost = k1, b, title_boost
         self.max_query_terms = max_query_terms
+        self.tokenizer = tokenizer
         self._lock = threading.Lock()
         self._docs: dict[str, Item] = {}
         self._lengths: dict[str, int] = {}  # item id -> document length in tokens
@@ -91,8 +98,8 @@ class BM25Retriever:
         self._synced: Sequence[Item] | None = None
 
     def _doc_tokens(self, item: Item) -> list[str]:
-        toks = tokenize(item.search_text())
-        toks += tokenize(item.title) * (self.title_boost - 1)
+        toks = list(self.tokenizer(item.search_text()))
+        toks += self.tokenizer(item.title) * (self.title_boost - 1)
         return toks
 
     def _add(self, item: Item) -> None:
@@ -167,9 +174,24 @@ class BM25Retriever:
 
     def rank(self, query: str, items: Sequence[Item], k: int, *,
              candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
+        return self._search(query, items, k, candidates)[0]
+
+    def relevance(self, query: str, items: Sequence[Item], k: int, *,
+                  candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
+        """Like :meth:`rank`, with scores from 0 to 1: how much of what the query says the item covers.
+
+        Rare words say more than common ones, and a word no item has counts as not covered. So a query
+        in somebody's own words, with little in common with any item, gives every item a low score.
+        """
+        found, most = self._search(query, items, k, candidates)
+        return [(item, score / most) for item, score in found]
+
+    def _search(self, query: str, items: Sequence[Item], k: int, candidates: Collection[str] | None,
+                ) -> tuple[list[tuple[Item, float]], float]:
+        """The best items, and what an item that covers the whole query would score."""
         if not items or k < 1:
-            return []
-        counts = Counter(tokenize(query))  # outside the lock: the query can be long
+            return [], 1.0
+        counts = Counter(self.tokenizer(query))  # outside the lock: the query can be long
         if candidates is not None and not isinstance(candidates, (set, frozenset, dict)):
             candidates = set(candidates)
         with self._lock:
@@ -178,6 +200,8 @@ class BM25Retriever:
             avg = (self._total / n) if n and self._total else 1.0
             fixed, per_token = self.k1 * (1 - self.b), self.k1 * self.b / avg  # length normalisation
             terms = self._query_terms(counts, n)
+            unknown = sum(qf for term, qf in counts.items() if term not in self._postings)
+            most = sum(w for w, _, _ in terms) + unknown * math.log(1 + (n + 0.5) / 0.5) * (self.k1 + 1)
             lengths = self._lengths
             norm_min = fixed + per_token * self._min_length
             # The most each term can add to any item's score.
@@ -224,7 +248,7 @@ class BM25Retriever:
                         score += w * f / (f + norm)
                 final.append((item_id, score))
             top = heapq.nsmallest(k, final, key=lambda x: (-x[1], x[0]))
-            return [(self._docs[item_id], s) for item_id, s in top]
+            return [(self._docs[item_id], s) for item_id, s in top], most or 1.0
 
 
 def _dot(a: Sequence[float], b: Sequence[float]) -> float:
@@ -282,6 +306,24 @@ class EmbeddingRetriever:
 
     def rank(self, query: str, items: Sequence[Item], k: int, *,
              candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
+        scored = [x for x in self._similarities(query, items, candidates) if x[1] > self.min_score]
+        scored.sort(key=lambda x: (-x[1], x[0].id))
+        return scored[:k]
+
+    def relevance(self, query: str, items: Sequence[Item], k: int, *,
+                  candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
+        """The similarity of *every* item, on a scale where 1 is the best item for this query and 0 a
+        typical (median) one. Models differ in the range their similarities fall in; this removes it."""
+        scored = self._similarities(query, items, candidates)
+        if not scored:
+            return []
+        values = sorted((s for _, s in scored), reverse=True)
+        typical = values[len(values) // 2]
+        spread = (values[0] - typical) or 1.0
+        return [(item, (s - typical) / spread) for item, s in scored if s > self.min_score]
+
+    def _similarities(self, query: str, items: Sequence[Item],
+                      candidates: Collection[str] | None) -> list[tuple[Item, float]]:
         pool = list(items) if candidates is None else [i for i in items if i.id in candidates]
         if not pool:
             return []
@@ -293,30 +335,38 @@ class EmbeddingRetriever:
                 raise ValueError(f"embed returned {len(qv)} dimensions for the query but {len(vec)} for {item.ref}; "
                                  "use one model for both")
             scored.append((item, _dot(qv, vec) / (nq * nv) if nq and nv else 0.0))
-        scored = [x for x in scored if x[1] > self.min_score]
-        scored.sort(key=lambda x: (-x[1], x[0].id))
-        return scored[:k]
+        return scored
 
 
 class HybridRetriever:
-    """Reciprocal-rank fusion of several retrievers (BM25 + embeddings by default).
+    """Several retrievers as one (BM25 + embeddings by default).
 
-    A retriever that raises, such as embeddings during an outage, is logged and left out of that
-    query, so recall keeps working on the others. Only when all of them fail does it raise.
+    Retrievers with a ``relevance`` method, which scores items on a common scale, are combined by
+    adding their scores: where the words of the query say little, the embeddings decide, and the
+    other way round. If any retriever has none, reciprocal-rank fusion is used, which only looks at
+    positions (``rrf_k``, and the first ``depth`` of each list). Rank fusion is much worse with a good
+    embedding model, because a poor keyword match counts as much as a good one.
+
+    A retriever that raises, such as embeddings during an outage, is logged and left out for
+    ``retry_after`` seconds, so recall keeps working on the others and doesn't wait for a timeout
+    every time. Only when all of them fail does it raise.
     """
 
     supports_candidates = True
 
-    def __init__(self, *retrievers: Retriever, rrf_k: int = 60, depth: int = 50) -> None:
+    def __init__(self, *retrievers: Retriever, rrf_k: int = 60, depth: int = 50, retry_after: float = 30.0) -> None:
         if not retrievers:
             raise ValueError("HybridRetriever needs at least one retriever")
         self.retrievers = retrievers
         self.rrf_k = rrf_k
         self.depth = depth
+        self.retry_after = retry_after
         self._failures: Counter[int] = Counter()
+        self._resting: dict[int, float] = {}  # retriever -> when to try it again
 
     def _failed(self, n: int, error: Exception) -> None:
         self._failures[n] += 1
+        self._resting[n] = time.monotonic() + self.retry_after
         if self._failures[n] % 100 == 1:
             log.warning("relock: %s failed (%s: %s); this recall used the other retrievers. %d failure(s) so far, "
                         "logged every 100th.", type(self.retrievers[n]).__name__, type(error).__name__, error,
@@ -325,31 +375,36 @@ class HybridRetriever:
     def rank(self, query: str, items: Sequence[Item], k: int, *,
              candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
         fused: dict[str, float] = {}
+        blend = all(callable(getattr(r, "relevance", None)) for r in self.retrievers)
         by_id: dict[str, Item] = {}
         subset: list[Item] | None = None
-        failed = 0
         depth = max(self.depth, k)
-        for n, r in enumerate(self.retrievers):
+        up = [n for n in range(len(self.retrievers)) if time.monotonic() >= self._resting.get(n, 0.0)]
+        up = up or list(range(len(self.retrievers)))
+        failed = 0
+        for n in up:
+            r = self.retrievers[n]
+            search = r.relevance if blend else r.rank  # type: ignore[attr-defined]
             try:
                 if candidates is None:
-                    ranked = r.rank(query, items, depth)
+                    ranked = search(query, items, depth)
                 elif getattr(r, "supports_candidates", False):
-                    ranked = r.rank(query, items, depth, candidates=candidates)  # type: ignore[call-arg]
+                    ranked = search(query, items, depth, candidates=candidates)
                 else:
                     if subset is None:
                         subset = [i for i in items if i.id in candidates]
-                    ranked = r.rank(query, subset, depth)
+                    ranked = search(query, subset, depth)
             except Exception as e:
                 failed += 1
-                if failed == len(self.retrievers):
+                if failed == len(up):
                     raise
                 self._failed(n, e)
                 continue
-            for rank, (item, _score) in enumerate(ranked):
-                fused[item.id] = fused.get(item.id, 0.0) + 1.0 / (self.rrf_k + rank + 1)
+            for rank, (item, score) in enumerate(ranked):
+                fused[item.id] = fused.get(item.id, 0.0) + (score if blend else 1.0 / (self.rrf_k + rank + 1))
                 by_id[item.id] = item
-        out = sorted(((by_id[i], s) for i, s in fused.items()), key=lambda x: (-x[1], x[0].id))
-        return out[:k]
+        top = heapq.nsmallest(k, fused.items(), key=lambda x: (-x[1], x[0]))
+        return [(by_id[i], s) for i, s in top]
 
 
 def rank_items(retriever: Retriever, query: str, items: Sequence[Item], k: int,

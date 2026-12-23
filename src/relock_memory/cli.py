@@ -45,6 +45,14 @@ def _llm_rewriter(args: argparse.Namespace) -> Any:
     return LLMRewriter(OpenAICompatible(args.llm_base_url, args.llm_model, api_key=args.llm_api_key))
 
 
+def _embed(args: argparse.Namespace) -> Any:
+    if not getattr(args, "embed_base_url", None):
+        return None
+    from .llm import OpenAICompatibleEmbeddings
+
+    return OpenAICompatibleEmbeddings(args.embed_base_url, args.embed_model, api_key=args.embed_api_key)
+
+
 def cmd_init(args: argparse.Namespace, mem: Memory) -> int:
     print(f"relock ledger ready: {mem.store!r}")
     return 0
@@ -388,7 +396,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         print(f"error: --cwd {args.cwd!r} is not a directory", file=sys.stderr)
         return 2
     _load_server_class()  # without the mcp extra, fail before touching the database
-    serve(args.db, transport=args.transport, rewriter=_llm_rewriter(args), verifiers=verifiers,
+    serve(args.db, transport=args.transport, rewriter=_llm_rewriter(args), embed=_embed(args), verifiers=verifiers,
           policy=WritePolicy(require_review=args.require_review),
           verifier_timeout=args.verifier_timeout, verifier_cwd=args.cwd,
           trust_agent_reports=args.trust_agent_reports,
@@ -402,7 +410,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     token = os.environ.get("RELOCK_TOKEN") or None
     port = _env_port() if args.port is None else args.port
-    serve(args.db, host=args.host, port=port, token=token, rewriter=_llm_rewriter(args),
+    serve(args.db, host=args.host, port=port, token=token, rewriter=_llm_rewriter(args), embed=_embed(args),
           policy=WritePolicy(require_review=args.require_review),
           idle_timeout=args.idle_timeout or None, k=args.k)
     return 0
@@ -571,6 +579,11 @@ def build_parser() -> argparse.ArgumentParser:
                             help="OpenAI-compatible endpoint for the LLM rewriter (default: hint rewriter)")
         target.add_argument("--llm-model", default=os.environ.get("RELOCK_LLM_MODEL"))
         target.add_argument("--llm-api-key", default=os.environ.get("RELOCK_LLM_API_KEY"))
+        target.add_argument("--embed-base-url", default=os.environ.get("RELOCK_EMBED_BASE_URL"),
+                            help="OpenAI-compatible endpoint for embeddings, to also find procedures by meaning "
+                                 "(default: by words only)")
+        target.add_argument("--embed-model", default=os.environ.get("RELOCK_EMBED_MODEL"))
+        target.add_argument("--embed-api-key", default=os.environ.get("RELOCK_EMBED_API_KEY"))
 
     sp = sub.add_parser("bench", help="Run RelapseBench.", add_help=False)
     sp.set_defaults(fn=None, bench=True)

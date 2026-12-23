@@ -626,7 +626,7 @@ class Memory:
             if (item.id, item.version) in self._stuck_warned:
                 return
             self._stuck_warned.add((item.id, item.version))
-        log.warning("relock: %r keeps failing (%d errors count against v%d), but none of them says what the right "
+        log.warning("relock: %r keeps failing (%d error(s) count against v%d), but none of them says what the right "
                     "rule is, so it stays as it is. Raise ToolError(..., correction=...), let a model write the fix "
                     "with LLMRewriter, or change it yourself: relock edit %s. `relock attention` lists all such "
                     "items.", item.ref, failures, item.version, item.ref)

@@ -76,11 +76,19 @@ export class Episode {
   recall(query: string, k?: number) {
     return this.client.post<{ context: string; items: Item[] }>(`/episodes/${this.id}/recall`, { query, k });
   }
-  /** Report a tool call's real outcome. This is the trusted signal relock learns from. */
-  async toolResult(tool: string, ok: boolean, error?: ToolError, result?: unknown) {
+  /**
+   * Report a tool call's real outcome. This is the trusted signal relock learns from.
+   * Pass `args` (any JSON): they tell a passing glitch from a call the agent had to change.
+   * They are compared within the episode and never stored.
+   */
+  async toolResult(tool: string, ok: boolean, error?: ToolError, args?: unknown, result?: unknown) {
     const out = await this.client.post<{ observations: Decision[] }>(
-      `/episodes/${this.id}/tool-result`, { tool, ok, error, result });
+      `/episodes/${this.id}/tool-result`, { tool, ok, error, args, result });
     return out.observations;
+  }
+  /** In a long task: the recalled items that changed since. If `context` isn't empty, add it to the prompt. */
+  refresh() {
+    return this.client.post<{ context: string; items: Item[] }>(`/episodes/${this.id}/refresh`, {});
   }
   close() { return this.client.post<Record<string, unknown>>(`/episodes/${this.id}/close`); }
 }

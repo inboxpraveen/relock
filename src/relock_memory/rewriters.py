@@ -18,7 +18,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
-from ._util import tokenize, truncate
+from ._util import truncate
+from ._words import tokenize
 from .delta import DeltaError, Op, _norm, parse_ops, validate
 from .llm import ReplyCutOff, extract_json
 from .types import Item

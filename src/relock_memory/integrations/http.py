@@ -732,10 +732,10 @@ def _warm(memory: Memory) -> None:
 
 def serve(db: str | None = None, *, host: str = "127.0.0.1", port: int = 8765, token: str | None = None,
           rewriter: Any = None, idle_timeout: float | None = 1800.0, k: int = 3,
-          policy: WritePolicy | None = None) -> None:
+          policy: WritePolicy | None = None, embed: Any = None) -> None:
     if not logging.getLogger().handlers:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    memory = Memory(db, rewriter=rewriter, policy=policy)
+    memory = Memory(db, rewriter=rewriter, policy=policy, embed=embed)
     server, svc = make_server(memory, host, port, token=token, idle_timeout=idle_timeout, k=k)
     # In the background, so health checks are answered at once; a recall that comes first waits for it.
     threading.Thread(target=_warm, args=(memory,), name="relock-warm", daemon=True).start()

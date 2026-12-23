@@ -17,8 +17,8 @@ for attempt in 1 2 3; do
   EP=$(post /episodes '{"task": "orders for March 14"}' | field '["episode_id"]')
   CONTEXT=$(post "/episodes/$EP/recall" '{"query": "fetch the orders placed on a date"}' | field '["context"]')
   case "$CONTEXT" in
-    *YYYY-MM-DD*) OUT='{"tool": "get_orders", "ok": true}' ;;
-    *) OUT='{"tool": "get_orders", "ok": false, "error": {"message": "invalid date", "status": 422,
+    *YYYY-MM-DD*) OUT='{"tool": "get_orders", "ok": true, "args": {"date": "2026-03-14"}}' ;;
+    *) OUT='{"tool": "get_orders", "ok": false, "args": {"date": "03/14/2026"}, "error": {"message": "invalid date", "status": 422,
              "correction": "Pass the date to get_orders as YYYY-MM-DD."}}' ;;
   esac
   VERDICT=$(post "/episodes/$EP/tool-result" "$OUT" | field '["observations"][0]["verdict"]')

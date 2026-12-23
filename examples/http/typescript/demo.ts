@@ -21,7 +21,7 @@ for (let attempt = 1; attempt <= 3; attempt++) {
   const ok = getOrders(date);
   const [obs] = await ep.toolResult("get_orders", ok, ok ? undefined : {
     message: `invalid date '${date}'`, status: 422, correction: "Pass the date to get_orders as YYYY-MM-DD.",
-  });
+  }, { date });
   await ep.close();
   console.log(`attempt ${attempt}: get_orders(${date}) ${ok ? "ok" : "failed"} -> ${obs.verdict}`);
 }

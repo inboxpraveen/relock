@@ -112,6 +112,7 @@ class Episode:
         self._damped: dict[tuple[str, int, tuple[str, str | None]], list[str]] = {}  # other tasks' errors cancelled here
         self._token: Any = None
         self._owner: Any = None  # the Toolkit that opened this episode for itself, if any
+        self._titles_listed = False  # by a Toolkit, which lists what else is in memory once per task
         self.summary: dict[str, Any] = {}
         event = self.store.make_event("episode_open", episode_id=self.id, data={"task": task, "meta": self.meta})
         self.store.create_episode(self.id, task, self.meta, event=event)

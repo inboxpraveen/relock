@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from .._util import approx_tokens, truncate
 from ..episode import Episode
 from ..memory import Memory
 from ..policy import WritePolicy
@@ -31,6 +32,14 @@ from ..types import Observation, RelockError
 # "yes" as a failure (as relock < 0.3.1 did) records a false report.
 _OUTCOMES = {**dict.fromkeys(("confirmed", "success", "succeeded", "passed", "ok", "true"), True),
              **dict.fromkeys(("failed", "fail", "failure", "error", "false"), False)}
+
+
+RECALL = ("Look up procedures learned from earlier tasks that are relevant to what you are about to do. "
+          "Follow the ones that fit.")
+# Measured (docs/results/search). There is no example on purpose: small models copy one word for word.
+RECALL_QUERY = ("What kind of job this is, in a few general words, the way its procedure would be titled, then other "
+                "words for the same job. Leave out names, numbers and other details of this case. Use the user's "
+                "language.")
 
 
 class _BadArgument(ValueError):
@@ -86,8 +95,13 @@ class Toolkit:
         task: str = "",
         idle_timeout: float | None = 1800.0,
         policy: WritePolicy | None = None,
+        titles: int = 50,
     ) -> None:
-        """``idle_timeout``: seconds without a toolkit call after which an episode the toolkit
+        """``titles``: once per task, a recall also lists the titles of the other procedures in memory,
+        so the model can ask for one the search missed. Up to this many are listed in full; of a larger
+        memory, only the next best matches. 0 lists none.
+
+        ``idle_timeout``: seconds without a toolkit call after which an episode the toolkit
         opened itself is closed (re-locked) and the next call starts a fresh one. Clients that
         never call ``end`` would otherwise keep their recalled items editable indefinitely.
         ``None`` disables it. Episodes you open yourself are never closed by the toolkit.
@@ -95,6 +109,7 @@ class Toolkit:
         self.memory = memory
         self.policy = policy
         self.k = k
+        self.titles = titles
         self.budget_tokens = budget_tokens
         self.allow_reports = allow_reports
         self.allow_teach = allow_teach
@@ -161,7 +176,9 @@ class Toolkit:
         """Look up procedures learned from earlier tasks that are relevant to what you are about to do.
 
         Args:
-            query: what you are trying to do, e.g. "fetch orders for a date range".
+            query: what kind of job this is, in a few general words, the way its procedure would be
+                titled, then other words for the same job. Leave out names, numbers and other details
+                of this case. Use the user's language.
 
         Returns the matching procedures with their ids and clause ids. Follow them, and cite the
         item and clause ids when you call state_expectation.
@@ -170,10 +187,30 @@ class Toolkit:
             query = _text("query", query, required=True)
         except _BadArgument as e:
             return f"error: {e}"
-        recall = self.episode().recall(query, k=self.k)
-        if not recall:
-            return "No relevant procedures in memory."
-        return recall.render(budget_tokens=self.budget_tokens)
+        ep = self.episode()
+        recall = ep.recall(query, k=self.k)
+        text = recall.render(budget_tokens=self.budget_tokens) if recall else "No relevant procedures in memory."
+        if self.titles > 0 and (not recall or not ep._titles_listed):
+            ep._titles_listed = True
+            text += self._other_titles(query, {h.item.id for h in recall}, text if recall else "")
+        return text
+
+    def _other_titles(self, query: str, found: set[str], used: str) -> str:
+        """What else is in memory. A model picks the right title far more often than a search does."""
+        others = [i for i in self.memory._active_items() if i.id not in found]
+        if len(others) > self.titles:  # too many to list: only the next best
+            others = [h.item for h in self.memory.search(query, k=self.k + 15) if h.item.id not in found]
+        room = None if self.budget_tokens is None else self.budget_tokens - approx_tokens(used)
+        names: list[str] = []
+        for item in others:
+            name = truncate(" ".join(item.title.split()), 100)
+            if room is not None:
+                room -= approx_tokens(name) + 1
+                if room < 25:  # what the sentence around them takes
+                    break
+            names.append(name)
+        return ("\n\nAlso in memory (if one of these fits better, recall it by its title): " + "; ".join(names)
+                if names else "")
 
     def state_expectation(self, item: str, prediction: str, clause_ids: list[str] | None = None,
                           tool: str | None = None) -> str:
@@ -272,10 +309,9 @@ class Toolkit:
         """Neutral ``{name, description, parameters}`` JSON-Schema tool definitions."""
         out = [
             {"name": "recall_memory",
-             "description": "Look up procedures learned from earlier tasks that are relevant to what you are "
-                            "about to do. Follow them and cite their ids in state_expectation.",
+             "description": RECALL + " Cite their ids in state_expectation.",
              "parameters": {"type": "object", "properties": {
-                 "query": {"type": "string", "description": "What you are trying to do."}},
+                 "query": {"type": "string", "description": RECALL_QUERY}},
                  "required": ["query"]}},
             {"name": "state_expectation",
              "description": "Before acting on a recalled procedure, state the concrete outcome you expect. "

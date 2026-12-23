@@ -73,7 +73,7 @@ fn main() -> Result<(), String> {
                                  json!({"query": "fetch the orders placed on a date"}))?;
         let date = agent_picks_date(recall["context"].as_str().unwrap_or(""));
         let ok = get_orders(date);
-        let mut outcome = json!({"tool": "get_orders", "ok": ok});
+        let mut outcome = json!({"tool": "get_orders", "ok": ok, "args": {"date": date}});
         if !ok {
             outcome["error"] = json!({
                 "message": format!("invalid date '{date}'"),

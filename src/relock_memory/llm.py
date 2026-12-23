@@ -1,8 +1,9 @@
-"""A tiny, dependency-free client for OpenAI-compatible chat endpoints.
+"""Tiny, dependency-free clients for OpenAI-compatible chat and embedding endpoints.
 
 Works with vLLM, SGLang, Ollama (``http://localhost:11434/v1``), llama.cpp
 server, LM Studio, TGI, OpenRouter and OpenAI itself. Anything else can be
-plugged in as a plain ``Callable[[str], str]``.
+plugged in as a plain ``Callable[[str], str]``, or ``Callable[[list[str]], list[list[float]]]`` for
+embeddings.
 """
 
 from __future__ import annotations
@@ -146,6 +147,26 @@ def _max_tokens(value: int | None) -> int:
     return int(raw)
 
 
+def _post(url: str, body: dict[str, Any], headers: dict[str, str], timeout: float, retries: int, what: str) -> str:
+    """POST JSON and return the response text. Outages are retried, then raised as transient."""
+    data = json.dumps(body).encode()
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:500]
+            if e.code not in (408, 429, 500, 502, 503, 504):
+                raise ToolError(f"{what} endpoint HTTP {e.code}: {detail}") from e
+            if attempt == retries:
+                raise TransientToolError(f"{what} endpoint HTTP {e.code}: {detail}") from e
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt == retries:
+                raise TransientToolError(f"{what} endpoint unreachable: {e}") from e
+        time.sleep(1.5 * (attempt + 1))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 class OpenAICompatible:
     """Callable chat client: ``llm("prompt") -> "reply"``.
 
@@ -195,30 +216,7 @@ class OpenAICompatible:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        data = json.dumps(body).encode()
-        last: Exception | None = None
-        for attempt in range(self.retries + 1):
-            req = urllib.request.Request(f"{self.base_url}/chat/completions", data=data, headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    body_text = resp.read().decode("utf-8", errors="replace")
-                return _reply_text(body_text)
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode(errors="replace")[:500]
-                if e.code in (408, 429, 500, 502, 503, 504) and attempt < self.retries:
-                    last = e
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                if e.code in (408, 429, 500, 502, 503, 504):
-                    raise TransientToolError(f"LLM endpoint HTTP {e.code}: {detail}") from e
-                raise ToolError(f"LLM endpoint HTTP {e.code}: {detail}") from e
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-                last = e
-                if attempt < self.retries:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise TransientToolError(f"LLM endpoint unreachable: {e}") from e
-        raise TransientToolError(f"LLM endpoint failed: {last}")
+        return _reply_text(_post(f"{self.base_url}/chat/completions", body, headers, self.timeout, self.retries, "LLM"))
 
     def __call__(self, prompt: str, **overrides: Any) -> str:
         messages = []
@@ -226,3 +224,53 @@ class OpenAICompatible:
             messages.append({"role": "system", "content": self.system})
         messages.append({"role": "user", "content": prompt})
         return self.chat(messages, **overrides)
+
+
+class OpenAICompatibleEmbeddings:
+    """Callable embeddings client, for ``Memory(embed=...)``: ``embed(["text", ...]) -> [vector, ...]``.
+
+    >>> embed = OpenAICompatibleEmbeddings("http://localhost:11434/v1", model="bge-m3")  # Ollama
+
+    Without arguments it reads ``RELOCK_EMBED_BASE_URL``, ``RELOCK_EMBED_MODEL`` and
+    ``RELOCK_EMBED_API_KEY``. A recall waits for it, so the timeout is short: relock searches by words
+    alone when it fails.
+    """
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        model: str | None = None,
+        *,
+        api_key: str | None = None,
+        timeout: float = 10.0,
+        retries: int = 0,
+        extra_body: dict[str, Any] | None = None,
+    ) -> None:
+        base = base_url or os.environ.get("RELOCK_EMBED_BASE_URL")
+        self.model = model or os.environ.get("RELOCK_EMBED_MODEL") or ""
+        if not base or not self.model:
+            raise ValueError("embeddings need an endpoint and a model: pass base_url and model, or set "
+                             "RELOCK_EMBED_BASE_URL and RELOCK_EMBED_MODEL")
+        self.base_url = base.rstrip("/")
+        self.api_key = api_key or os.environ.get("RELOCK_EMBED_API_KEY") or _openai_key_for(self.base_url)
+        self.timeout = timeout
+        self.retries = retries
+        self.extra_body = extra_body or {}
+
+    def __repr__(self) -> str:
+        return f"OpenAICompatibleEmbeddings({self.base_url!r}, model={self.model!r})"
+
+    def __call__(self, texts: list[str]) -> list[list[float]]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        reply = _post(f"{self.base_url}/embeddings", {"model": self.model, "input": texts, **self.extra_body},
+                      headers, self.timeout, self.retries, "embeddings")
+        try:
+            rows = sorted(json.loads(reply)["data"], key=lambda r: r["index"])
+            vectors = [[float(x) for x in r["embedding"]] for r in rows]
+        except (ValueError, KeyError, TypeError):
+            raise ToolError(f"embeddings endpoint returned an unexpected response: {reply[:300]!r}") from None
+        if len(vectors) != len(texts):
+            raise ToolError(f"embeddings endpoint returned {len(vectors)} vectors for {len(texts)} texts")
+        return vectors

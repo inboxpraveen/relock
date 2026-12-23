@@ -34,12 +34,13 @@ from ..memory import Memory
 from ..policy import WritePolicy
 from ..signals import ErrorClass, Signal, Source
 from ..types import RelockError
-from .toolkit import Toolkit, _message, outcome_json
+from .toolkit import RECALL, RECALL_QUERY, Toolkit, _message, outcome_json
 
 log = logging.getLogger("relock.mcp")
 
 INSTRUCTIONS = """relock is a procedural memory that corrects itself.
-1. At the start of a task call relock_begin, then relock_recall with what you are about to do.
+1. At the start of a task call relock_begin, then relock_recall with the kind of job in a few general
+   words. If a title it lists under "Also in memory" fits better, recall that title.
 2. Follow the recalled procedures. Before relying on one, call relock_expect with the item id,
    the clause ids you rely on and the concrete outcome you predict.
 3. Resolve the expectation: prefer relock_verify (the server runs a trusted check); otherwise
@@ -228,8 +229,7 @@ def build_server(
         return kit.begin_episode(task)
 
     @server.tool(name="relock_recall",
-                 description="Recall learned procedures relevant to what you are about to do. "
-                             "Returns items with ids and clause ids.")
+                 description=f"{RECALL} Returns them with ids and clause ids. query: {RECALL_QUERY}")
     def relock_recall(query: str) -> str:
         return kit.recall_memory(query)
 
@@ -315,6 +315,7 @@ def serve(
     transport: str = "stdio",
     rewriter: Any = None,
     policy: WritePolicy | None = None,
+    embed: Any = None,
     trust_verifier_output: bool = True,
     **kwargs: Any,
 ) -> None:
@@ -322,7 +323,7 @@ def serve(
         log.warning("relock MCP over %s: this server holds one episode at a time, shared by every client "
                     "that connects, so one client's relock_begin takes over another's episode. Serve a "
                     "single client (run one server per agent).", transport)
-    memory = Memory(db, rewriter=rewriter, policy=policy)
+    memory = Memory(db, rewriter=rewriter, policy=policy, embed=embed)
     server = build_server(memory, trust_verifier_output=trust_verifier_output, **kwargs)
     try:
         server.run(transport=transport)
