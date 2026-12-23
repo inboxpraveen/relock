@@ -156,7 +156,8 @@ mem = relock.Memory("agent.db", redact=redact)
 ```
 
 The arguments of a tool call are compared, never stored. An error message can repeat them, though, and it
-goes through `redact` like any other text. Rules you add yourself are stored as you wrote them.
+goes through `redact` like any other text. Rules you add yourself are stored as you wrote them. To use
+`redact` with the HTTP or MCP server, start it from Python: both `serve()` functions take it.
 
 ## Keep customers apart
 

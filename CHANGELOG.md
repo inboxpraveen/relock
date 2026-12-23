@@ -9,11 +9,17 @@ and fixed what went wrong. The database schema is unchanged, and 0.5 can still o
 
 - **Agents that recover from an error now teach something.** An agent follows an old rule, gets an error,
   corrects its own call and carries on. Until now that success cancelled the failure, so the rule was never
-  fixed. It is now fixed after the second task that has to work around it.
+  fixed. The failure now counts. After the second such task the rule is fixed, if the error says what is
+  right or you have connected a model. If neither, `relock attention` lists it.
 - **Errors that come as text are understood better.** Over HTTP and MCP an error is often just a message.
   relock now recognises far more ways to say "this call was rejected", and far more kinds of outage.
 - **When several rules share a tool**, one failure fixes the rule that was wrong. Before, the correction
   could be added to all of them.
+- **More kinds of tool failure are seen:** an async tool called with the wrong arguments, a function that
+  returns a task or a generator that fails later, and a returned error after the agent had stated a
+  prediction.
+- **A verified person can correct the agent more than once in a task.** Each correction is applied at once,
+  also while another fix is being written. Before, the second one waited, and one could be lost.
 
 ### Rules that are right are left alone
 
@@ -31,23 +37,25 @@ and fixed what went wrong. The database schema is unchanged, and 0.5 can still o
 - Search with embeddings finds the right rule far more often. `OpenAICompatibleEmbeddings` connects any
   OpenAI-compatible endpoint, and `relock serve` and `relock mcp` take `--embed-base-url` and
   `--embed-model`.
-- Agents that search for themselves are told how to word the search, and see the titles of the other rules
+- Agents that search for themselves are told how to word the search, and see the titles of other rules
   once per task. [How well it works](docs/results/search/README.md).
 
 ### Long tasks and async code
 
 - `ep.refresh()` (HTTP: `POST /v1/episodes/{id}/refresh`) returns the rules that changed while a task was
   running. Over MCP, a rewritten rule is returned to the assistant at once.
-- `async with mem.episode(...)`, `ep.arecall`, `ep.arefresh` and the like, and
+- `async with mem.aepisode(...)`, `ep.arecall`, `ep.arefresh` and the like, and
   `AsyncRelockCallbackHandler` for LangChain. None of them blocks the event loop.
-- Streaming tools (generators and async generators) are recorded when they finish.
-- While a model writes a fix, other tool calls of the task carry on.
+- Streaming tools (generators and async generators) are recorded when they finish. Errors that the reader
+  of the stream throws into it reach the tool, and don't count against the rule.
+- While a model writes a fix, other tool calls of the task carry on. One call waits for at most one time
+  limit, however many rules it concerns.
 
 ### Running it
 
 - `relock attention` (`mem.attention()`, `GET /v1/attention`) lists the rules that keep failing and need a
   person, and says what to do. With `--fail` it can run in cron or CI.
-- `Memory(redact=...)` keeps secrets and personal data out of the database.
+- `Memory(redact=...)` keeps secrets and personal data out of the database, the logs and the models.
 - `@mem.wrap(check=...)` and `checks.no_error()` are for tools that return errors instead of raising them.
 - How to [keep customers apart](docs/production.md#keep-customers-apart) with a Postgres schema for each.
 
@@ -76,7 +84,9 @@ and fixed what went wrong. The database schema is unchanged, and 0.5 can still o
 - An error that only mentions a timeout, such as `KeyError: 'timeout'`, is no longer taken for an outage.
   Wrapped exceptions and database errors are classified by their cause and their SQLSTATE code.
 - An authenticated correction is no longer lost if another agent changes the rule at the same moment.
-- A slow or failing embeddings endpoint no longer slows down every search.
+- Text an agent taught (with `allow_teach`) can't influence how a rule that a person wrote is fixed.
+- An embeddings endpoint that is down no longer slows down every search, and one bad vector, or one rule
+  that is too long to embed, no longer breaks the search by meaning for all the others.
 - Cancelled async calls no longer leave predictions open.
 - Exports rebuild the exact prompt when a tool serves several rules.
 

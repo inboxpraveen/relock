@@ -48,7 +48,8 @@ close()                                # re-lock; open expectations -> void
    `sum(weight) >= min_evidence + inertia * ln(1 + confirmations)`. An authenticated user
    correction is authoritative and skips this check.
 4. Fewer than `max_rewrites_per_item_per_episode` rewrites have happened (default 1, which
-   prevents oscillation within one window).
+   prevents oscillation within one window). An authenticated correction is not held to it, unless it is 0,
+   which allows no rewrite at all.
 5. The rewriter proposes a delta. It works outside the episode's lock, so other tool calls of the same
    task carry on, and each process asks about one version only once at a time. If the episode has closed
    or spent its budget by the time the answer comes, nothing is written (`rewrite_deferred`) and the
@@ -83,8 +84,9 @@ re-read it (`ep.get(item)` or `ep.refresh()`) and retry within the same task.
 
 **Outcomes count for what the model was shown.** Until the agent has read the new version, its calls still
 follow the old one. A success then says nothing about the new version and is `ignored`, and a failure is
-stored as `stale`. In the same way, an item that `render(budget_tokens=...)` cut from the prompt gets no
-automatic outcomes.
+stored as `stale`. If another episode made the rewrite and this one hasn't noticed, its outcomes count for the
+old version, and the new one is unaffected. In the same way, an item that `render(budget_tokens=...)` cut
+from the prompt gets no automatic outcomes, unless the agent had read it earlier in the task.
 
 ## Admission (trust gate)
 
@@ -130,15 +132,17 @@ cancelled rather than left pending.
 3. Built-in exception types:
    - `TimeoutError`, `ConnectionError` and `InterruptedError` -> transient;
    - `AssertionError` -> semantic;
-   - `ValueError`, `TypeError`, `LookupError`, `AttributeError`, `NotImplementedError` -> programmatic.
+   - `ValueError`, `TypeError`, `LookupError`, `AttributeError`, `NotImplementedError`, a file that is
+     missing, exists already or may not be opened -> programmatic.
 4. Class-name hints across the MRO (`ReadTimeout`, `RateLimitError`, `ValidationError`, ...).
-5. Any other `OSError` (network and file-system errors) -> transient. This errs towards never
+5. Any other `OSError` (network errors, a full disk) -> transient. This errs towards never
    learning from an environment problem.
 6. The wording of the message, as below.
 7. Anything else -> unknown (weight 0.5).
 
 SQLSTATE codes are used where a database driver gives them. If an exception was raised from another one
-(`raise ToolFailed(...) from TimeoutError()`), a transient cause makes it transient.
+(`raise ToolFailed(...) from TimeoutError()`), a transient cause makes it transient. An exception group is
+what its members are, and transient if any of them is.
 
 A failure known only by its message (`tool_result(error="...")`, the HTTP API's `error.message`) is judged
 by its wording. The exception it names comes first, as in `KeyError: 'timeout'`. Then outage wording makes
@@ -146,6 +150,7 @@ it transient: timed out, rate limit, a dropped connection, a 408, 425, 429 or 5x
 rejection makes it programmatic: another 4xx status, a validation or SQL error, an unknown field. Source
 code, file names and identifiers quoted in the message don't count as outage wording. What fits neither
 is unknown.
+
 `KeyboardInterrupt`, `asyncio.CancelledError` and LangGraph interrupts are not outcomes and are
 never recorded.
 
@@ -170,7 +175,8 @@ while some are open is not recorded, and a warning names it (once per tool). It 
 **Tools that several items share.** One failed call creates an expectation for each item that lists the
 tool, but usually only one of them is at fault. When none of the evidence points at one item alone, the
 rewriter is shown the others too, and the item the correction fits best is changed. That settles the
-failure for the rest.
+failure for the rest. An item that an agent taught is never shown, or preferred, when the item under repair
+was written by a person.
 
 Instrumentation never changes tool behaviour. Results are returned unchanged, exceptions are
 re-raised, and errors inside relock are logged rather than raised. A tool wrapped twice, or wrapped
@@ -250,7 +256,7 @@ WHERE v.change_kind = 'reconsolidate' AND v.created_at > now() - interval '7 day
 |---|---|
 | Prompt injection rewrites a trusted procedure ("memory poisoning") | `ENVIRONMENT`, `AGENT` and `SELF` sources cannot open writes; their errors are stored as `blocked` for audit. |
 | A (possibly injected) agent piggybacks its own text on a *trusted* failure | Text reaches the rewriter only from trusted authors. Predictions stated through the toolkit or MCP are marked `author="agent"` and withheld from the rewriter. A `correction` the agent passes to `relock_verify` is dropped. Clause ids the agent cites don't set the edit scope, so it can't aim a genuine failure's fix at a clause it wants gone. All three apply unless the operator trusts agent reports. As defence in depth, `HintRewriter` adds the correction rather than overwrite a cited clause when another clause resembles it more. |
-| Secrets or personal data end up in the ledger | `Memory(redact=fn)` is applied to tasks, queries, results, errors and corrections before they are stored, logged or shown to a rewriter. Call arguments are never stored. Items you add are stored as given. |
+| Secrets or personal data end up in the ledger | `Memory(redact=fn)` is applied to tasks, queries, results, errors, corrections and what an agent teaches, before they are stored, logged or sent to a model. Tracebacks are then left out of the log. Call arguments are never stored. Items you add are stored as given. |
 | Injected text reaches the rewriter through a trusted tool's error message | Mark the signal `detail_trusted=False`. The failure counts, but its text is withheld from the rewriter. |
 | One flaky failure overwrites a good procedure | Transient classes never count; evidence threshold with inertia; flake damping by later confirmations. |
 | Fake confirmations make a poisoned item sticky | Only trusted confirmations raise confidence and inertia. |
@@ -285,7 +291,7 @@ Not mitigated:
 - Retrieval loads all active items into memory per revision. That is fine for thousands of
   items, up to about [100,000](production.md#scale); beyond that, plug in a `Retriever` backed by a
   vector index.
-- Store access is synchronous. For async code there are `arecall`, `aobserve` and the like, which run in
-  relock's own threads, and `async with mem.episode(...)`. Wrapped `async` tools are recorded there too.
+- Store access is synchronous. For async code there are `aepisode`, `arecall`, `aobserve` and the like, which run
+  in relock's own threads. Wrapped `async` tools are recorded there too.
 - relock does not decide *what* to remember. It manages how remembered procedures change. Pair it
   with whatever creates items (humans, `teach_memory`, distillation from traces).

@@ -74,7 +74,8 @@ exception counts as a failure. The wrapper:
 
 - compares the arguments of a failed call with the next one, to tell a fluke from a rule the agent had to
   [work around](design.md#admission-trust-gate). Arguments are never stored;
-- records generators and async generators (streaming tools) when they finish;
+- records streaming tools (generators) when they finish, and functions that return a task or a coroutine
+  when that ends;
 
 - keeps the signature, docstring and `async`-ness, so framework tool schemas don't change;
 - returns results and re-raises exceptions unchanged;
@@ -168,7 +169,7 @@ rows = get_orders("2026-03-14")          # the wrapped tool resolves `exp` with 
 - **`tool`** binds the expectation to a wrapped tool, whose next call resolves it, whether or
   not the item lists that tool in `tools`.
 - **`check`** decides whether the outcome matches. The built-ins in `relock_memory.checks` are
-  `succeeds()`, `fails()`, `equals(x)`, `non_empty()`, `has_keys(*keys)`, `matches(regex)`,
+  `succeeds()`, `no_error()`, `fails()`, `equals(x)`, `non_empty()`, `has_keys(*keys)`, `matches(regex)`,
   `predicate(fn)` and `schema(json_schema)`. Any `(result, error) -> (bool, reason)` callable also
   works. The check sees what the call returned or raised, so `fails()` matches a call that raises.
   A transient error never matches, and a check that itself raises counts as a mismatch.
@@ -203,9 +204,13 @@ Every call returns an `Observation` whose `decision` says what happened: `confir
 delta), `blocked` (untrusted or transient), `declined` (the rewriter proposed no change, or did
 recently and [is not asked again yet](design.md#rewriters)),
 `review` (the fix waits for [approval](production.md#review-changes-before-rollout)), `invalid_edit` (the proposed edit broke a rule), `conflict` (another episode rewrote the item
-first) or `ignored`. A success is `ignored` when an untrusted source reports it, or when the agent got
-there by changing a call that had failed in the same episode: it worked around the stored rule, so the
-success says nothing in the rule's favour (see [flake damping](design.md#admission-trust-gate)).
+first) or `ignored`. A success is `ignored` when it says nothing in the stored rule's favour:
+
+- the agent got there by changing a call that had failed in the same episode, so it worked around the rule
+  (see [flake damping](design.md#admission-trust-gate));
+- the result looks like an error, and nobody said how to judge it;
+- the rule has been rewritten in this episode, and the agent hasn't read the new version yet;
+- an untrusted source reports it.
 
 An authenticated correction that the rewriter declines, or turns into an invalid edit, is closed
 rather than left pending, so it can't carry later failures past the evidence threshold.
@@ -256,11 +261,11 @@ A wrapped tool that runs outside every episode records nothing. If other episode
 time, relock logs a warning naming the tool, once per tool. Give each agent its own episode, or
 its own `Toolkit`.
 
-**In async code**, use `async with` and the methods that start with `a`. They do the same work in relock's
+**In async code**, use `aepisode` and the other methods that start with `a`. They do the same work in relock's
 own threads, so a database or a model call never blocks your event loop:
 
 ```python
-async with mem.episode("nightly sync") as ep:
+async with mem.aepisode("nightly sync") as ep:
     rules = await ep.arecall("sync the orders")
     ...                                                 # await your wrapped async tools as usual
     changed = await ep.arefresh()
@@ -285,8 +290,9 @@ for call in response.tool_calls:
         output = my_dispatch(call)                         # your tools, wrapped with @mem.wrap
 ```
 
-The first `recall_memory` of a task also lists the titles of up to 50 other items, so a model whose search
-missed can pick the right one by name. Change the number with `Toolkit(mem, titles=...)`; 0 turns it off.
+The first `recall_memory` of a task also lists the titles of the other items, so a model whose search
+missed can pick the right one by name. If there are more than `Toolkit(mem, titles=50)`, it lists only the
+closest 15 or so; 0 turns the list off.
 
 The model gets `recall_memory` and `state_expectation`, plus `report_outcome` (on by default, but
 untrusted: logged, never applied) and `teach_memory` (off unless `allow_teach=True`). The toolkit
@@ -318,7 +324,8 @@ tools stay untouched. For `ainvoke` and `astream`, use `AsyncRelockCallbackHandl
 nothing blocks the event loop. Keep in mind:
 
 - **A tool can also be wrapped with `@mem.wrap`.** The handler records the call and the wrapper
-  stands aside, so each call counts once.
+  stands aside, so each call counts once. If the wrapper has a `check=`, it is the other way round,
+  because the check needs the result as your tool returned it.
 - **Interrupts are not failures.** LangGraph's `interrupt()`, `Command(goto=...)` and cancelled
   runs are never recorded.
 - **Run the graph inside an episode**, as above. The handler records nothing outside one.

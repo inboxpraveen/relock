@@ -114,7 +114,7 @@ to change them are in [Configuration](configuration.md#write-policy).
 | A correction replaces the old rule | no: both are retrievable | no: both are in the file | if the model chooses to | yes: the line that was wrong is replaced |
 | What can change memory | any write | any write | a model, deciding from what it read | trusted signals only |
 | A prompt injection's "fix" | stored | stored | can be stored | logged, never applied |
-| A one-off flaky failure | stored | stored | can be stored | needs a second trusted error; the next success cancels it |
+| A one-off flaky failure | stored | stored | can be stored | needs a second trusted error, and is dropped if the same call then works |
 | Which memory caused a failure | the model guesses | the model guesses | the model guesses | recorded by the retrieval trace |
 | History | varies | git, if any | varies | every version and decision, with rollback |
 

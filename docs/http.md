@@ -72,7 +72,7 @@ Items are attributed to a tool through the `tools` list given when the item is a
 | `POST /v1/episodes/{id}/expect` | Record an explicit prediction. `clauses` limits which clauses can be rewritten; `tool` binds the prediction to a tool. |
 | `POST /v1/episodes/{id}/observe` | Resolve one expectation. `source` is `tool` (default), `verifier`, `agent` or `environment`. |
 | `POST /v1/episodes/{id}/correct` | A human correction. It rewrites only with `"authenticated": true`. |
-| `GET /v1/attention` | The items that keep failing and need a person, with the reason. See [what needs you](production.md#see-what-needs-you). |
+| `GET /v1/attention` | Every rule that keeps failing, with its `state`. Those in `stuck` or `review` need a person. See [what needs you](production.md#see-what-needs-you). |
 | `GET /v1/health` | Liveness and version. No token needed. |
 
 Errors are JSON, `{"error": {"code": "...", "message": "..."}}`, with these statuses:
@@ -122,9 +122,12 @@ An operator can [review it](production.md#review-changes-before-rollout) against
   framings, or two `Content-Length` or `Transfer-Encoding` headers, is refused.
 - **Shutdown:** on `SIGTERM` (for example `docker stop`) the server re-locks every open episode
   and closes the database before exiting.
-- **Logs:** the server logs every ledger event at INFO to stderr (requests at DEBUG): rewrites,
-  prediction errors, blocked or declined writes and conflicts, each with episode and item ids.
-  Set `RELOCK_LOG_LEVEL=DEBUG` to include event payloads, or `WARNING` to keep only problems.
+- **Logs:** the server logs to stderr. At INFO that is rewrites, prediction errors, blocked or declined
+  writes and conflicts, each with episode and item ids. `RELOCK_LOG_LEVEL=DEBUG` adds recalls,
+  confirmations and requests, and `WARNING` keeps only problems. For everything about an event, use
+  `relock events --json`.
+- **Secrets:** to [keep them out](production.md#keep-secrets-out) of the database, start the server from
+  Python: `relock_memory.integrations.http.serve("agent.db", token="...", redact=redact)`.
 - **Retention:** the ledger grows with every tool call. Run `relock prune --older-than 30d`
   from a scheduled job (see [retention](production.md#growth-and-retention)).
 - **Replicas:** open episodes live in the server process. With more than one replica on a shared

@@ -31,11 +31,14 @@ your agent only ever sees the current version.
   Python (any framework), and with any other language over HTTP.
 - **Free, open source, and runs on your machine.** Rules live in one file, or in Postgres for a team.
   There is no account, and nothing leaves your machine unless you connect a hosted AI model.
-- **Quick to try:** `pip install relock-memory` and paste [one example](#see-it-happen). No API key needed.
+- **Quick to try:** `pip install relock-memory`, then run [one short Python example](#see-it-happen). No API
+  key needed. For Claude Code or Cursor, [connect it as an MCP server](#start-with-what-you-already-have).
 - **Tested:** across 8 AI models in long sessions, agents followed a correction **98%** of the time with
-  relock, and **60%** with a memory that adds notes. [See the results](#does-it-work).
-- **Hard to mislead:** a web page, an email or the agent's own opinion can't change a rule. Failed calls,
-  checks you choose and people you have verified can.
+  relock, and **60%** when the correction was added as a note next to the old rule.
+  [See the results](#does-it-work).
+- **Careful:** a rule changes only when calls that use it, or checks you chose, keep failing, or when a
+  person you have verified corrects it. An outage doesn't count, and neither does what a web page, an
+  email or the agent itself says. You can approve each change first, and undo it later.
 
 ## Sound familiar?
 
@@ -131,6 +134,9 @@ pip install "relock-memory[mcp]"
 relock --db /path/to/relock.db import CLAUDE.md
 claude mcp add relock -- relock --db /path/to/relock.db mcp --verifier lint="ruff check ."
 ```
+
+The last command is for Claude Code. [Cursor, VS Code and others](docs/mcp.md) take a few lines of JSON
+instead.
 
 Once you have seen the assistant look its rules up in relock, delete them from `CLAUDE.md`, so there is
 only one copy. From then on, when something changes, you replace the rule with `relock edit` and every

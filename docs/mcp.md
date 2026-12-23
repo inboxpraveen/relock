@@ -69,7 +69,7 @@ relock --db /path/to/relock.db add "Run the tests" "Run the tests with pytest -q
 | tool | what it does |
 |---|---|
 | `relock_begin(task)` | Starts an episode for a new task. |
-| `relock_recall(query)` | Returns matching procedures with item and clause ids. Recalled items become editable. The first recall of a task also lists the titles of up to 50 others, in case one of them fits better. |
+| `relock_recall(query)` | Returns matching procedures with item and clause ids. Recalled items become editable. The first recall of a task also lists the titles of the others, in case one of them fits better (in a memory of more than about 50, only the closest 15). |
 | `relock_expect(item, prediction, clause_ids?, tool?)` | States what the agent expects before it relies on a procedure. Returns an expectation id. |
 | `relock_verify(expectation_id, verifier)` | The server runs a configured verifier and resolves the expectation from its exit code. This is the trusted path. If this rewrites the procedure, the answer includes the new version. |
 | `relock_report(expectation_id, outcome, ...)` | The agent's own account of what happened, with `outcome` `confirmed` or `failed`. Logged; never rewrites memory by default. |
@@ -95,8 +95,9 @@ The agent can only pick a verifier by name. The server runs the command and read
 itself. Two red runs are enough evidence to rewrite a new rule; one that has passed many times needs
 more. If the check turns green after the assistant changed something, the red run still counts: the
 assistant had to work around the rule. If it turns green with nothing changed, the red run was a fluke and
-is dropped. (relock compares the state of the git work tree. Outside a git repository it can't tell, and
-the red run counts.) What the agent writes in its tool calls never reaches the rewriter. The verifier's output does, because the [LLM rewriter](configuration.md#rewriters)
+is dropped. (relock compares the state of the git work tree. It doesn't see
+changes to files that git ignores. Outside a git repository, or with another repository inside yours, it
+can't tell, and the red run counts.) What the agent writes in its tool calls never reaches the rewriter. The verifier's output does, because the [LLM rewriter](configuration.md#rewriters)
 works out the fix from it. It is first asked whether the rule is to blame at all, and leaves it alone if
 not. (The default rewriter needs no model, but it only applies a correction
 that came with the failure, and a verifier doesn't give one.) That output can include text the agent influenced,

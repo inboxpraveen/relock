@@ -29,7 +29,7 @@ relock.WritePolicy(
     edit_scope="cited",          # replace/remove only clauses the prediction relied on, if it cited any
     max_ops=4,                   # most clause operations in one rewrite
     max_clause_chars=600,        # longest clause a rewrite may write
-    max_rewrites_per_item_per_episode=1,
+    max_rewrites_per_item_per_episode=1,  # automatic ones: a verified person isn't limited (0: none at all)
     attribute_undeclared=False,  # also attribute tool outcomes to recalled items that list no tools
     authoritative_users=True,    # authenticated user corrections skip the evidence threshold
     require_review=False,        # True holds validated edits for an operator
@@ -101,8 +101,9 @@ endpoint.
 
 If the evidence carries a correction, the model only has to write it into the right clause. If it
 doesn't, the model is first asked what is to blame: a clause, a missing step, or just this one call, such
-as a mistyped id. It may change only what it blames, and when it blames the call, the rule stays as it is
-and the model's reason is kept (`relock attention` shows it).
+as a mistyped id. It may change only what it blames (a reply that names nothing to blame is held to the
+usual limits on an edit). When it blames the call, the rule stays as it is, and `relock attention --all`
+shows the model's reason.
 
 Models are good at this, and not perfect. In [our test](results/unstated/README.md) with 72 cases, four
 models fixed 25 to 28 of 28 outdated rules and made an unneeded edit to 4 to 18 of 36 procedures that
@@ -137,7 +138,7 @@ arrived broken and I want my money back" often doesn't, because it shares no wor
 
 | Who words the search? | What to do |
 |---|---|
-| Your agent, through MCP, `Toolkit` or the LangChain tools | Nothing. The tool tells the model how to word it, and lists the titles of the other rules once per task. |
+| Your agent, through MCP, `Toolkit` or the LangChain tools | Nothing. The tool tells the model how to word it, and lists the titles of other rules once per task. |
 | Your code, with a short description of the job | Nothing. |
 | Your code, with the user's message as it is | Turn on embeddings. By words alone, only about one in four of these finds the right rule. |
 
