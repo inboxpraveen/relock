@@ -156,8 +156,9 @@ never recorded.
 
 **Errors that are returned, not raised.** A result such as `{"error": "..."}`, `{"ok": false}` or
 `"Error: ..."` is not a success, but it may also be a normal record *about* a failure. Without a `check` it
-is `ignored`, with a warning once per tool. An MCP result with `isError` says so outright and is a failure.
-Text never does, whatever it says, because it may be a web page or a file that the tool has fetched.
+is `ignored`, with a warning once per tool. An MCP result object with `isError` says so outright and is a
+failure. Text or a `dict` never does, whatever it says, because it may be a page or a response that the tool
+has fetched. If your tool reports its own errors that way, say so with `check=checks.no_error()`.
 
 ## Attribution of tool outcomes
 

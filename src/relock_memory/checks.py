@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ._util import short_repr
+from ._util import as_text, short_repr
 
 CheckFn = Callable[[Any, "BaseException | None"], "tuple[bool, str]"]
 
@@ -58,10 +58,10 @@ def returned_error(result: Any) -> tuple[str, bool] | None:
 
     The second value says whether the result states it outright (MCP's ``isError``), or only has
     the shape of one: ``{"error": "..."}``, ``{"ok": false}``, ``"Error: ..."``. A record *about* a
-    failure, such as a job's status, has that shape too. Text never states it outright, whatever it
-    says: it may be a web page or a file that the tool has fetched.
+    failure, such as a job's status, has that shape too. Only a result object states it outright. Text
+    or a dict never does, whatever it says: it may be a page or a response that the tool has fetched.
     """
-    outright = not isinstance(result, str)
+    outright = not isinstance(result, (str, dict))
     if result is None or isinstance(result, (bool, int, float, bytes, list, tuple, set)):
         return None
     if isinstance(result, str):
@@ -171,10 +171,10 @@ def matches(pattern: str, flags: int = 0) -> Check:
     def fn(result: Any, error: BaseException | None) -> tuple[bool, str]:
         if error is not None:
             return False, _err_reason(error)
-        text = result if isinstance(result, str) else short_repr(result, 10_000)
+        text = as_text(result, 10_000)
         if rx.search(text):
             return True, f"matches /{pattern}/"
-        return False, f"does not match /{pattern}/: {short_repr(text, 120)}"
+        return False, f"does not match /{pattern}/: {short_repr(result, 120)}"
 
     return Check(fn, f"matches({pattern!r})")
 

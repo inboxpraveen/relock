@@ -1126,16 +1126,16 @@ class Episode:
         here = [c is own or c.here() for c in claims]
         if True in here:
             return True, claims[here.index(True)]
-        unsure = [c for c, h in zip(claims, here) if h is None]
-        if not unsure:
-            return False, None  # called directly, while the framework runs the same tool elsewhere
         if len(claims) == 1 and not claims[0].certain:
             return True, claims[0]
         # Go by the arguments. Another of the calls may have been refused before it got here, and its
         # failure is the callback's to record.
         args = given()
-        claim = next((c for c in unsure if not c.taken and _same_arguments(c.args, args)), None)
-        return claim is not None or not all(c.certain for c in unsure), claim
+        claim = next((c for c in claims if not c.taken and _same_arguments(c.args, args)), None)
+        # Outside every run of the framework, this is a direct call beside them. Inside another run, it
+        # may be a step of the tool itself: better to miss a direct call than to count a failure twice.
+        direct = all(h is None and c.certain for c, h in zip(claims, here))
+        return claim is not None or not direct, claim
 
     def _take_over(self, claim: Claim) -> list[Expectation]:
         """What the framework's callback bound for this call. The caller records the outcome instead."""

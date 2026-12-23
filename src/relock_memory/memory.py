@@ -121,12 +121,13 @@ def _still_to_come(result: Any) -> bool:
 
 
 def _wrapped_inside(wrappers: weakref.WeakSet[Callable[..., Any]], fn: Any) -> Any:
-    """The wrapped tool that ``fn`` is, or calls: through ``functools.partial`` or decorators that use
-    ``functools.wraps``."""
+    """The wrapped tool that ``fn`` is, or calls: as a method, or through ``functools.partial`` or
+    decorators that use ``functools.wraps``."""
     for _ in range(20):
         if fn is None or _is_wrapper(wrappers, fn):
             return fn
-        fn = fn.func if isinstance(fn, functools.partial) else getattr(fn, "__wrapped__", None)
+        fn = (fn.__func__ if inspect.ismethod(fn) else fn.func if isinstance(fn, functools.partial)
+              else getattr(fn, "__wrapped__", None))
     return None
 
 

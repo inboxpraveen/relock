@@ -278,7 +278,15 @@ _SPARE = 1_000_000
 
 
 def short_repr(value: Any, limit: int = 400) -> str:
-    clean = CLEAN.get()
+    return _short(value, limit, CLEAN.get())
+
+
+def as_text(value: Any, limit: int) -> str:
+    """A value as the text a check looks at: as it is, secrets included. Never store or show it."""
+    return value if isinstance(value, str) else _short(value, limit, None)
+
+
+def _short(value: Any, limit: int, clean: Callable[[str], str] | None) -> str:
     if isinstance(value, str):
         text = value[:limit + _SPARE]
     else:
