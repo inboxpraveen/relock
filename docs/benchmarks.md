@@ -66,6 +66,13 @@ and every call is published: 11,520 probe calls, $7.33 in API spend. The per-mod
 tables, the costs and the caveats are in [results/models](results/models/), and the
 pre-registered design in [DESIGN.md](results/models/DESIGN.md).
 
+**Two questions this study doesn't answer** have tests of their own. In it, every error said what the right
+rule was. [When it doesn't](results/unstated/README.md), a model has to work it out: four models fixed 25 to
+28 of 28 outdated rules, and made an unneeded edit to 4 to 18 of 36 procedures that were fine. The study also
+didn't test [how well the right rule is found](results/search/README.md) in a larger memory. Search and the
+prompt for unstated corrections have changed since the study; the benchmark keeps the search it was run with,
+and every error in it states a correction, so its results can still be reproduced.
+
 ## Structural mode: model-free
 
 ![RelapseBench structural results](results/structural.svg)

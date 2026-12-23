@@ -34,6 +34,7 @@ that weakens one of these needs a very good reason and a test:
   `detail_trusted=False` signal text.
 - There is exactly one active version per item. Old versions are superseded, never deleted.
 - Every gate decision is written to the event log.
+- The arguments of a tool call are compared in memory. They are never stored, logged or shown to a model.
 
 The [design doc](docs/design.md) has the full lifecycle and threat model.
 
@@ -55,6 +56,11 @@ page. Each fact should live on one page, with other pages linking to it.
 The structural RelapseBench mode is deterministic. If you change retrieval, the bench systems or
 the scenarios, regenerate the published tables with `relock bench --out docs/results` and
 commit them. CI fails when `docs/results/structural.md` no longer matches a fresh run.
+
+Two smaller tests have scripts of their own: `scripts/search_quality.py` (is the right rule found?) and
+`scripts/unstated_fixes.py` (does a model fix the right thing when the error doesn't say what is right?).
+If you change search or a prompt, run them and update `docs/results/search` or `docs/results/unstated`. Don't
+tune on the published cases: write new ones to try ideas on.
 
 Behavioural results on real models are the most valuable contribution right now. Run
 `relock bench --mode behavioral --base-url ... --model ...` and open an issue or pull request with

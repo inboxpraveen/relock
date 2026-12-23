@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.6.0 - 2026-12-24
+
+We used relock the way real agents do, in long tasks, with shared tools, vague errors and many languages,
+and fixed what went wrong. The database schema is unchanged, and 0.5 can still open the same database.
+
+### More outdated rules get fixed
+
+- **Agents that recover from an error now teach something.** An agent follows an old rule, gets an error,
+  corrects its own call and carries on. Until now that success cancelled the failure, so the rule was never
+  fixed. It is now fixed after the second task that has to work around it.
+- **Errors that come as text are understood better.** Over HTTP and MCP an error is often just a message.
+  relock now recognises far more ways to say "this call was rejected", and far more kinds of outage.
+- **When several rules share a tool**, one failure fixes the rule that was wrong. Before, the correction
+  could be added to all of them.
+
+### Rules that are right are left alone
+
+- **The model is asked what is to blame before it changes anything.** When an error didn't say what was
+  right, a model asked for a repair used to give one, even if the agent had only mistyped an id. In
+  [our test](docs/results/unstated/README.md) that changed 22 to 32 of 36 good rules. Asked for the cause
+  first, the same four models changed 0 to 9, added a line of advice to 4 to 13, and still fixed 25 to 28 of
+  28 outdated rules.
+- **Outcomes count for the version your agent has read**, not for one that was written meanwhile.
+
+### Finding the right rule
+
+- Search matches the forms of a word (*refund*, *refunds*), splits names such as `getOrders`, and reads
+  Chinese, Japanese, Korean and other languages written without spaces, which hardly worked before.
+- Search with embeddings finds the right rule far more often. `OpenAICompatibleEmbeddings` connects any
+  OpenAI-compatible endpoint, and `relock serve` and `relock mcp` take `--embed-base-url` and
+  `--embed-model`.
+- Agents that search for themselves are told how to word the search, and see the titles of the other rules
+  once per task. [How well it works](docs/results/search/README.md).
+
+### Long tasks and async code
+
+- `ep.refresh()` (HTTP: `POST /v1/episodes/{id}/refresh`) returns the rules that changed while a task was
+  running. Over MCP, a rewritten rule is returned to the assistant at once.
+- `async with mem.episode(...)`, `ep.arecall`, `ep.arefresh` and the like, and
+  `AsyncRelockCallbackHandler` for LangChain. None of them blocks the event loop.
+- Streaming tools (generators and async generators) are recorded when they finish.
+- While a model writes a fix, other tool calls of the task carry on.
+
+### Running it
+
+- `relock attention` (`mem.attention()`, `GET /v1/attention`) lists the rules that keep failing and need a
+  person, and says what to do. With `--fail` it can run in cron or CI.
+- `Memory(redact=...)` keeps secrets and personal data out of the database.
+- `@mem.wrap(check=...)` and `checks.no_error()` are for tools that return errors instead of raising them.
+- How to [keep customers apart](docs/production.md#keep-customers-apart) with a Postgres schema for each.
+
+### Behaviour changes
+
+- **A success after a changed call is `ignored`** and no longer cancels the failure before it. (0.3.1 did
+  this only if the error carried a correction.) Pass `args` to `ep.tool_result` or the HTTP API, so that
+  relock can tell a changed call from a repeated one. Over MCP, a check that turns green after the assistant
+  changed files no longer cancels the red run before it.
+- **More rewrites if you use a model.** Because of the change above, a model is now asked about failures that
+  0.5 dropped. It can also make an unneeded edit where 0.5 did nothing. To approve each change, set
+  `require_review=True`.
+- **A clear rejection given as text counts in full**, so it takes two failures rather than four.
+- **A result that looks like an error no longer counts as a success**, such as `{"error": "..."}` or
+  `"Error: ..."`. Without a `check` it counts neither way, and a warning says so once per tool.
+- **Search results can come in a different order.** To keep the old matching of words, pass
+  `retriever=relock.BM25Retriever(tokenizer=...)` with your own function.
+- A rule that `render(budget_tokens=...)` cut from the prompt gets no outcomes.
+- `LLMRewriter` gives up after 120 seconds in total. Change it with `timeout=`. A rewriter of your own can
+  now be called from several threads at once, for different rules.
+- When nobody stated a correction, a rewriter's prompt and the exported training data ask for the cause
+  first: `why`, `cause`, `clause`, `ops`.
+
+### Fixes
+
+- An error that only mentions a timeout, such as `KeyError: 'timeout'`, is no longer taken for an outage.
+  Wrapped exceptions and database errors are classified by their cause and their SQLSTATE code.
+- An authenticated correction is no longer lost if another agent changes the rule at the same moment.
+- A slow or failing embeddings endpoint no longer slows down every search.
+- Cancelled async calls no longer leave predictions open.
+- Exports rebuild the exact prompt when a tool serves several rules.
+
 ## 0.5.1 - 2026-12-17
 
 - Documentation: a rewritten README and first pages that start from the problem, and a new

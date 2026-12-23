@@ -30,7 +30,7 @@ episode = mem.episode(task)            # open window
   <act>
   observe(expectation, result | error, signal)
       matched  -> trusted?  confidence += 1, cancel same-tool pending evidence (flake damping)
-                  (not counted right after a corrected failure of the tool in this episode)
+                  (not counted if the agent changed the call after a failure in this episode)
       mismatch -> admit(signal)?
                     no  -> error row status=blocked (audited, never counts)
                     yes -> error row status=pending, beta += 1
@@ -49,7 +49,10 @@ close()                                # re-lock; open expectations -> void
    correction is authoritative and skips this check.
 4. Fewer than `max_rewrites_per_item_per_episode` rewrites have happened (default 1, which
    prevents oscillation within one window).
-5. The rewriter proposes a delta.
+5. The rewriter proposes a delta. It works outside the episode's lock, so other tool calls of the same
+   task carry on, and each process asks about one version only once at a time. If the episode has closed
+   or spent its budget by the time the answer comes, nothing is written (`rewrite_deferred`) and the
+   evidence is kept.
 6. The delta validates:
    - ops are `replace`, `add` or `remove`, with non-empty text where they write one;
    - ops reference existing clauses, and no two ops touch the same clause;
@@ -76,7 +79,12 @@ close()                                # re-lock; open expectations -> void
    version impossible even under bugs or concurrent writers.
 
 After an automatic rewrite the item stays labile in the same episode at its new version, so the agent can
-re-read it (`ep.get(item)`) and retry within the same task.
+re-read it (`ep.get(item)` or `ep.refresh()`) and retry within the same task.
+
+**Outcomes count for what the model was shown.** Until the agent has read the new version, its calls still
+follow the old one. A success then says nothing about the new version and is `ignored`, and a failure is
+stored as `stale`. In the same way, an item that `render(budget_tokens=...)` cut from the prompt gets no
+automatic outcomes.
 
 ## Admission (trust gate)
 
@@ -93,12 +101,20 @@ Confirmations raise confidence only from trusted sources. Otherwise an attacker 
 inertia with fake "it worked" reports and make a poisoned procedure harder to fix.
 
 **Flake damping.** A trusted confirmation cancels up to `confirmation_cancels` (default 1.0) of
-pending, non-authoritative evidence against the same version from the same tool (`None` for
-expectations without one). A confirmation is not counted at all, so it neither raises confidence
-nor cancels anything, when the episode already holds a pending error of the same item, version
-and tool that carries a correction the rewriter would see: the agent most likely followed that
-correction, so the success says nothing for the stored procedure. A success after a failure
-without a correction is still treated as a possible flake.
+pending, non-authoritative evidence against the same version from the same tool or named verifier.
+What a success says about an earlier failure of the same tool *in the same episode* depends on the call:
+
+- **The same call, with the same arguments, now works:** the failure was a fluke and is cancelled.
+- **A changed call works:** the agent worked around the rule. The success is `ignored`: it neither
+  raises confidence nor cancels anything, so a rule that every task has to work around gets fixed.
+- **The arguments are unknown** (not passed to `tool_result`): it counts as a changed call if the failure
+  carried a correction or was a definite rejection (a programmatic or semantic error), since those fail
+  the same way every time. Otherwise it may have been a fluke, and is damped.
+
+Arguments are compared inside the process, as a digest. They are never stored and never reach the
+rewriter. If a tool that had been working fails later in the same episode, the failures of other
+episodes that its successes had cancelled are restored: a tool that serves many purposes works most of
+the time, and that shouldn't hide the one purpose where its rule is wrong.
 
 An authoritative correction that the rewriter declines, or that yields an invalid edit, is
 cancelled rather than left pending.
@@ -118,13 +134,24 @@ cancelled rather than left pending.
 4. Class-name hints across the MRO (`ReadTimeout`, `RateLimitError`, `ValidationError`, ...).
 5. Any other `OSError` (network and file-system errors) -> transient. This errs towards never
    learning from an environment problem.
-6. Anything else -> unknown (weight 0.5).
+6. The wording of the message, as below.
+7. Anything else -> unknown (weight 0.5).
 
-A failure known only by its message (`tool_result(error="...")`, the HTTP API's `error.message`)
-is unknown, unless the message reads as transient: timed out, rate limit, too many requests,
-service unavailable, a dropped connection, or an HTTP 408/425/429/5xx status.
+SQLSTATE codes are used where a database driver gives them. If an exception was raised from another one
+(`raise ToolFailed(...) from TimeoutError()`), a transient cause makes it transient.
+
+A failure known only by its message (`tool_result(error="...")`, the HTTP API's `error.message`) is judged
+by its wording. The exception it names comes first, as in `KeyError: 'timeout'`. Then outage wording makes
+it transient: timed out, rate limit, a dropped connection, a 408, 425, 429 or 5xx status. Then a clear
+rejection makes it programmatic: another 4xx status, a validation or SQL error, an unknown field. Source
+code, file names and identifiers quoted in the message don't count as outage wording. What fits neither
+is unknown.
 `KeyboardInterrupt`, `asyncio.CancelledError` and LangGraph interrupts are not outcomes and are
 never recorded.
+
+**Errors that are returned, not raised.** A result such as `{"error": "..."}`, `{"ok": false}` or
+`"Error: ..."` is not a success, but it may also be a normal record *about* a failure. Without a `check` it
+is `ignored`, with a warning once per tool. An MCP result with `isError` says so outright and is a failure.
 
 ## Attribution of tool outcomes
 
@@ -139,6 +166,11 @@ while some are open is not recorded, and a warning names it (once per tool). It 
    item lists the tool;
 2. otherwise, an automatic `succeeds()` expectation for each labile item whose `tools` contains the
    tool name (plus items that declare no tools, if `attribute_undeclared=True`).
+
+**Tools that several items share.** One failed call creates an expectation for each item that lists the
+tool, but usually only one of them is at fault. When none of the evidence points at one item alone, the
+rewriter is shown the others too, and the item the correction fits best is changed. That settles the
+failure for the rest.
 
 Instrumentation never changes tool behaviour. Results are returned unchanged, exceptions are
 re-raised, and errors inside relock are logged rather than raised. A tool wrapped twice, or wrapped
@@ -158,7 +190,10 @@ their text. Implementations:
 - `LLMRewriter(llm)`: builds a one-item, clause-id prompt and parses JSON while tolerating
   `<think>` blocks, code fences and chatter. It validates the delta against the same rules and
   feeds errors back for up to `max_attempts`; a reply without an `ops` list counts as invalid.
-  On failure it falls back to `HintRewriter` (pass `fallback=None` for none).
+  On failure it falls back to `HintRewriter` (pass `fallback=None` for none). When no evidence states a
+  correction, a second prompt asks for the cause first: `clause`, `missing` or `call`. Only the edit that
+  fits the cause is taken: one `replace` of the blamed clause, or one `add`. For `call` nothing changes, and
+  the model's reason is stored on the `declined` event.
 - `CallableRewriter(fn)`: any function returning ops.
 
 A rewriter sees at most 20 eligible errors: the authoritative ones first, then the most recent. The
@@ -215,6 +250,7 @@ WHERE v.change_kind = 'reconsolidate' AND v.created_at > now() - interval '7 day
 |---|---|
 | Prompt injection rewrites a trusted procedure ("memory poisoning") | `ENVIRONMENT`, `AGENT` and `SELF` sources cannot open writes; their errors are stored as `blocked` for audit. |
 | A (possibly injected) agent piggybacks its own text on a *trusted* failure | Text reaches the rewriter only from trusted authors. Predictions stated through the toolkit or MCP are marked `author="agent"` and withheld from the rewriter. A `correction` the agent passes to `relock_verify` is dropped. Clause ids the agent cites don't set the edit scope, so it can't aim a genuine failure's fix at a clause it wants gone. All three apply unless the operator trusts agent reports. As defence in depth, `HintRewriter` adds the correction rather than overwrite a cited clause when another clause resembles it more. |
+| Secrets or personal data end up in the ledger | `Memory(redact=fn)` is applied to tasks, queries, results, errors and corrections before they are stored, logged or shown to a rewriter. Call arguments are never stored. Items you add are stored as given. |
 | Injected text reaches the rewriter through a trusted tool's error message | Mark the signal `detail_trusted=False`. The failure counts, but its text is withheld from the rewriter. |
 | One flaky failure overwrites a good procedure | Transient classes never count; evidence threshold with inertia; flake damping by later confirmations. |
 | Fake confirmations make a poisoned item sticky | Only trusted confirmations raise confidence and inertia. |
@@ -249,7 +285,7 @@ Not mitigated:
 - Retrieval loads all active items into memory per revision. That is fine for thousands of
   items, up to about [100,000](production.md#scale); beyond that, plug in a `Retriever` backed by a
   vector index.
-- Store access is synchronous, which is fast for local SQLite. For async frameworks this is a
-  short blocking call.
+- Store access is synchronous. For async code there are `arecall`, `aobserve` and the like, which run in
+  relock's own threads, and `async with mem.episode(...)`. Wrapped `async` tools are recorded there too.
 - relock does not decide *what* to remember. It manages how remembered procedures change. Pair it
   with whatever creates items (humans, `teach_memory`, distillation from traces).

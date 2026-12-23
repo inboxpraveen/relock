@@ -1,0 +1,26 @@
+name: My agent keeps making the same mistake
+description: The most useful thing you can send us, even if you don't use relock yet.
+labels: ["real-case"]
+body:
+  - type: textarea
+    id: mistake
+    attributes:
+      label: What does it keep getting wrong?
+      placeholder: It keeps calling our API with dates like 03/14/2026, although I told it to use 2026-03-14.
+    validations:
+      required: true
+  - type: textarea
+    id: rule
+    attributes:
+      label: Where is the old instruction, and where did you put the correction?
+      placeholder: Both are in CLAUDE.md, the correction further down.
+  - type: input
+    id: agent
+    attributes:
+      label: Which agent or framework, and which model?
+      placeholder: Claude Code, LangGraph, our own loop...
+  - type: textarea
+    id: signal
+    attributes:
+      label: How could a program notice that it was wrong?
+      description: An error message, a failing test, a person who corrects it. Please remove anything private.

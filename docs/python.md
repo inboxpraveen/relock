@@ -33,11 +33,27 @@ with mem.episode("refund order 1042") as ep:
 | `recall.render(budget_tokens=None, show_ids=True)` | Markdown with item keys and clause ids. `budget_tokens` drops whole items from the tail. |
 | `ep.use("orders.fetch")` | Load one item by key or id without a search (a named skill). It becomes editable too. |
 | `ep.get("orders.fetch")` | The item's current version in this episode. Re-read it after a rewrite to retry the task with the fix. |
+| `ep.refresh()` | The recalled items that changed since your model last saw them. For [long tasks](#long-tasks). |
 | `ep.close()` | Re-lock and return a summary. The `with` block calls it for you. |
 | `mem.search(query, k=5)` | Read-only search. Nothing becomes editable. |
 
 Pass `mem.episode(task, policy=...)` to give one agent a different [write policy](configuration.md#write-policy).
 Other keyword arguments are stored as the episode's metadata.
+
+**Search for the job, not the message.** `ep.recall("refund an order")` works better than passing on
+everything the user wrote. If you can't, [turn on embeddings](configuration.md#search).
+
+### Long tasks
+
+In a task with many steps, a rule may be fixed while your agent is still working: by its own failures,
+by another agent or by a person. The prompt still shows the old version. Call `refresh()` between steps,
+and add what it returns:
+
+```python
+changed = ep.refresh()
+if changed:                                             # empty if nothing changed
+    messages.append({"role": "user", "content": changed.render()})
+```
 
 ## Wrap your tools
 
@@ -56,6 +72,10 @@ Inside an episode, each call to a wrapped tool is checked against the recalled i
 it, which are the ones whose `tools=[...]` names the tool. A return counts as a success; an
 exception counts as a failure. The wrapper:
 
+- compares the arguments of a failed call with the next one, to tell a fluke from a rule the agent had to
+  [work around](design.md#admission-trust-gate). Arguments are never stored;
+- records generators and async generators (streaming tools) when they finish;
+
 - keeps the signature, docstring and `async`-ness, so framework tool schemas don't change;
 - returns results and re-raises exceptions unchanged;
 - logs a problem it hits while recording an outcome instead of raising it, so your agent sees the
@@ -63,6 +83,19 @@ exception counts as a failure. The wrapper:
 - ignores interrupts and cancellation (`KeyboardInterrupt`, `asyncio.CancelledError`, LangGraph's
   `interrupt()`), which say nothing about the procedure;
 - does nothing outside an episode.
+
+**If your tool returns errors instead of raising them**, say so, or its failures can't teach anything:
+
+```python
+from relock_memory import checks
+
+@mem.wrap(check=checks.no_error())       # {"error": ...}, {"ok": false}, "Error: ..." count as failures
+def create_ticket(title: str) -> dict: ...
+```
+
+`check` can be any [check](#explicit-predictions). Without one, a result that looks like an error counts
+neither for nor against the rule, and relock logs a warning once. If such results are normal for your tool,
+pass `check=checks.succeeds()`.
 
 Wrapping a tool twice is harmless: `mem.wrap` returns an already wrapped tool unchanged. A
 `functools.partial` is recorded under its function's name; other callables without a name, under
@@ -73,10 +106,13 @@ another process, report the outcome yourself. Items named in `items=` must have 
 the episode; others are skipped with a warning.
 
 ```python
-ep.tool_result("get_orders", rows)                                 # success
-ep.tool_result("get_orders", error=exc)                            # failure, classified like a raise
+ep.tool_result("get_orders", rows, args={"date": date})             # success
+ep.tool_result("get_orders", error=exc, args={"date": date})       # failure, classified like a raise
 ep.tool_result("get_orders", error="invalid date", items=["orders.fetch"])
 ```
+
+Pass `args` whenever you can, in any form. They tell relock whether a later success was the same call
+working after all, or a changed one. They are compared, not stored.
 
 ## Report failures well
 
@@ -94,10 +130,12 @@ raise relock.TransientToolError("upstream is down")       # never counts as evid
 - **Any other exception is classified by type.** A `ValueError`, `TypeError`, `LookupError` or an
   HTTP 4xx such as 400, 404 or 422 counts. A `TimeoutError`, a `ConnectionError`, an HTTP 408,
   425 or 429, or any 5xx is transient and never counts. Anything unrecognised counts at half
-  weight. The full rules are in the [error taxonomy](design.md#error-taxonomy).
-- **An error given only as a message**, as in `ep.tool_result("get_orders", error="...")`,
-  counts at half weight, unless it reads as transient: a timeout, a rate limit, a 5xx status or a
-  dropped connection never counts.
+  weight, so it takes four failures rather than two. The full rules are in the
+  [error taxonomy](design.md#error-taxonomy).
+- **An error given only as a message**, as in `ep.tool_result("get_orders", error="...")`, is judged by
+  its wording. A clear rejection, such as `422 Unprocessable Entity` or `unknown parameter`, counts in
+  full, a timeout or a rate limit never counts, and anything else counts at half weight. If you know which
+  it is, raise `ToolError` or `TransientToolError` and leave nothing to guess.
 - **Error text from a remote server can carry injected text.** Raise
   `relock.ToolError(message, detail_trusted=False)`, or report the failure with
   `Signal.tool_error(exc, detail_trusted=False)`. The failure still counts, but its message and
@@ -164,11 +202,10 @@ Every call returns an `Observation` whose `decision` says what happened: `confir
 (with the evidence so far and the amount required), `rewritten` (with the new version and its
 delta), `blocked` (untrusted or transient), `declined` (the rewriter proposed no change, or did
 recently and [is not asked again yet](design.md#rewriters)),
-`invalid_edit` (the proposed edit broke a rule), `conflict` (another episode rewrote the item
-first) or `ignored`. A success is `ignored` when an untrusted source reports it, or when it comes
-right after a failure of the same tool in the same episode that carried a correction: the agent
-most likely followed the correction, so the success says nothing for the stored rule (see
-[flake damping](design.md#admission-trust-gate)).
+`review` (the fix waits for [approval](production.md#review-changes-before-rollout)), `invalid_edit` (the proposed edit broke a rule), `conflict` (another episode rewrote the item
+first) or `ignored`. A success is `ignored` when an untrusted source reports it, or when the agent got
+there by changing a call that had failed in the same episode: it worked around the stored rule, so the
+success says nothing in the rule's favour (see [flake damping](design.md#admission-trust-gate)).
 
 An authenticated correction that the rewriter declines, or turns into an invalid edit, is closed
 rather than left pending, so it can't carry later failures past the evidence threshold.
@@ -219,6 +256,19 @@ A wrapped tool that runs outside every episode records nothing. If other episode
 time, relock logs a warning naming the tool, once per tool. Give each agent its own episode, or
 its own `Toolkit`.
 
+**In async code**, use `async with` and the methods that start with `a`. They do the same work in relock's
+own threads, so a database or a model call never blocks your event loop:
+
+```python
+async with mem.episode("nightly sync") as ep:
+    rules = await ep.arecall("sync the orders")
+    ...                                                 # await your wrapped async tools as usual
+    changed = await ep.arefresh()
+```
+
+There are also `atool_result`, `aobserve`, `acorrect` and `aclose`. Wrapped `async` tools are recorded
+off the event loop without any of this.
+
 ## Raw tool calling: `Toolkit`
 
 If you drive the model's tool calls yourself, `Toolkit` gives the model memory tools and a
@@ -234,6 +284,9 @@ for call in response.tool_calls:
     else:
         output = my_dispatch(call)                         # your tools, wrapped with @mem.wrap
 ```
+
+The first `recall_memory` of a task also lists the titles of up to 50 other items, so a model whose search
+missed can pick the right one by name. Change the number with `Toolkit(mem, titles=...)`; 0 turns it off.
 
 The model gets `recall_memory` and `state_expectation`, plus `report_outcome` (on by default, but
 untrusted: logged, never applied) and `teach_memory` (off unless `allow_teach=True`). The toolkit
@@ -261,7 +314,8 @@ with mem.episode("deploy build 4242"):
 ```
 
 The handler records the real outcome of every tool run in the active episode, so your existing
-tools stay untouched. Keep in mind:
+tools stay untouched. For `ainvoke` and `astream`, use `AsyncRelockCallbackHandler` instead, so that
+nothing blocks the event loop. Keep in mind:
 
 - **A tool can also be wrapped with `@mem.wrap`.** The handler records the call and the wrapper
   stands aside, so each call counts once.
@@ -270,7 +324,8 @@ tools stay untouched. Keep in mind:
 - **Run the graph inside an episode**, as above. The handler records nothing outside one.
 - **Let tools raise.** LangChain reports a raised exception through `on_tool_error`, including
   inside LangGraph's `ToolNode`, and a `ToolMessage` with `status="error"` also counts as a
-  failure. A tool that turns its own errors into text (`handle_tool_error=True`) and is called
-  with plain arguments returns what looks like a normal result, and is recorded as a success.
+  failure. A tool that turns its own errors into text (`handle_tool_error=True`) returns what looks
+  like a normal result. Text that starts like an error (`"Error: ..."`) counts neither way; any other
+  text counts as a success.
 
 A runnable version is [`examples/03_langgraph_callbacks.py`](../examples/03_langgraph_callbacks.py).

@@ -106,8 +106,8 @@ It quotes table names for the wrong database, or uses a column that was renamed 
 the error, fixes the query, and gets its answer. Tomorrow it makes the same mistake, and pays for
 the same retry.
 
-Wrap the function that runs the query. After the second failure, relock can update the rule behind
-it, so later queries start from the right one.
+Wrap the function that runs the query. relock notices that the agent had to change its query to make it
+work. After the second time, it can update the rule behind it, so later queries start from the right one.
 
 Database errors rarely say what the right rule is, so let a model work it out from the message. See
 [let a model write the fixes](getting-started.md#6-let-a-model-write-the-fixes). In our benchmark's

@@ -28,17 +28,22 @@ steps:
 | 1 | `POST /v1/episodes` `{"task": "..."}` | Opens a reconsolidation window and returns `episode_id`. |
 | 2 | `POST /v1/episodes/{id}/recall` `{"query": "..."}` | Returns `context` for your prompt. Recalled items become editable. |
 | 3 | *(your model acts and calls a tool)* | |
-| 4 | `POST /v1/episodes/{id}/tool-result` `{"tool": "get_orders", "ok": false, "error": {...}}` | Reports what really happened. This is the trusted signal relock learns from. |
+| 4 | `POST /v1/episodes/{id}/tool-result` `{"tool": "get_orders", "args": {...}, "ok": false, "error": {...}}` | Reports what really happened. This is the trusted signal relock learns from. |
 | 5 | `POST /v1/episodes/{id}/close` | Re-locks the episode. Its items are no longer editable. |
 
 A failed call carries an error object:
 
 ```json
-{"tool": "get_orders", "ok": false,
+{"tool": "get_orders", "args": {"date": "03/14/2026"}, "ok": false,
  "error": {"message": "invalid date '03/14/2026'", "status": 422,
            "correction": "Pass the date to get_orders as YYYY-MM-DD."}}
 ```
 
+- **`args`** are the call's arguments, as any JSON. They tell relock whether a later success is the same
+  call working after all (the failure was a fluke) or a changed call (the agent had to work around the
+  rule, so the failure stands). They are compared, never stored.
+- **`status`** is the HTTP status your tool got, if any. Without it, relock judges the message by its
+  wording. What it can't make sense of counts at half weight.
 - **`correction`** is the rule that would have been right. When enough trusted evidence has
   accumulated (two failures by default), relock rewrites the clause that fired, in place. The
   old version is kept for audit and rollback, and is never retrieved again.
@@ -50,10 +55,8 @@ A failed call carries an error object:
   response body. The failure still counts, but its text never reaches the rewriter.
 - **The `error` fields mean the same for every `source`.** A `verifier` failure marked
   `"transient": true` or carrying a 5xx `status` never counts either.
-- **A retry that succeeds after a corrected failure is `ignored`.** When a call failed with a
-  `correction` and a later call of the same tool in the same episode succeeds, that success is
-  not counted as a confirmation: the client most likely followed the correction, so it says
-  nothing for the stored rule, and the failure stays as evidence.
+- **A changed call that succeeds after a failure is `ignored`.** The agent got past the stored rule rather
+  than following it, so the success isn't counted in the rule's favour, and the failure stays as evidence.
 
 Items are attributed to a tool through the `tools` list given when the item is added
 (`POST /v1/items`). To attribute an outcome to specific items instead, pass `"items": [...]`.
@@ -65,9 +68,11 @@ Items are attributed to a tool through the `tools` list given when the item is a
 | `POST /v1/items` | Add a procedure: `title`, `clauses`, optional `key`, `tools`, `exist_ok`. |
 | `GET /v1/items`, `GET /v1/items/{ref}`, `GET /v1/items/{ref}/history` | Read active items (a page at a time: `limit`, default 500, and `after`, the previous page's `next_after`), one item, or every version of it. |
 | `POST /v1/episodes/{id}/use` | Load an item by key, which makes it editable without a search. |
+| `POST /v1/episodes/{id}/refresh` | In a long task: the recalled items that changed since they were last returned, with a new `context` for your prompt. |
 | `POST /v1/episodes/{id}/expect` | Record an explicit prediction. `clauses` limits which clauses can be rewritten; `tool` binds the prediction to a tool. |
 | `POST /v1/episodes/{id}/observe` | Resolve one expectation. `source` is `tool` (default), `verifier`, `agent` or `environment`. |
 | `POST /v1/episodes/{id}/correct` | A human correction. It rewrites only with `"authenticated": true`. |
+| `GET /v1/attention` | The items that keep failing and need a person, with the reason. See [what needs you](production.md#see-what-needs-you). |
 | `GET /v1/health` | Liveness and version. No token needed. |
 
 Errors are JSON, `{"error": {"code": "...", "message": "..."}}`, with these statuses:
@@ -128,3 +133,6 @@ An operator can [review it](production.md#review-changes-before-rollout) against
 - **LLM rewrites:** start the server with `--llm-base-url` / `--llm-model` (or the
   `RELOCK_LLM_*` variables) to have a model write the corrected clause. Without it, the
   deterministic hint rewriter applies the `correction` text.
+- **Search by meaning:** if your harness sends the user's own words as the `query`, start the server with
+  `--embed-base-url` / `--embed-model` (or the `RELOCK_EMBED_*` variables). See
+  [search](configuration.md#search).

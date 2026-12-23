@@ -26,7 +26,7 @@ relock handles both with three rules:
   can change a rule. The agent's own claims, a web page or a timeout can't.
 
 relock knows which rule was in use when something failed. It can't know for certain that the rule was
-the *reason*. That is why it waits for more than one failure, lets a later success cancel a one-off,
+the *reason*. That is why it waits for more than one failure, drops failures that go away by themselves,
 and works best with checks that fail because a rule is wrong rather than for many other reasons.
 
 ## The lifecycle of a memory
@@ -43,8 +43,9 @@ again.
    lines of the rule it depends on.
 3. **A surprise counts against the rule.** If the prediction fails for a reason that can be trusted,
    relock keeps it as evidence. By default it takes two failures to change a rule, and more if the
-   rule has worked many times before. If the same tool then works again, a one-off failure is
-   cancelled out.
+   rule has worked many times before. If the very same call works when it is tried again, the failure was
+   a fluke and is dropped. If the agent had to change the call to make it work, the failure stands: the
+   agent got there in spite of the rule.
 4. **The wrong line is replaced.** The edit is small and limited to the lines involved. The database
    allows one active version of each rule, so an old version can't come back next to the new one.
 5. **The task ends and memory locks.** A late write is refused with `EpisodeClosedError`. Evidence
@@ -87,11 +88,11 @@ Blocked signals aren't thrown away. Each one is stored with the reason, so you c
 change memory. Some further safeguards sit on top, and each has a name you will meet in the settings:
 
 - An **evidence threshold** stops a single noisy failure from rewriting a good rule. By default it
-  takes two trusted errors; an error relock can't classify counts as half.
+  takes two trusted errors; an error relock can't make sense of counts as half.
 - **Inertia** makes well-proven versions need more evidence: `+0.5 * ln(1 + confirmations)`.
 - **Flake damping** cancels a pending error when a later call of the same tool confirms the same
-  version. A success in the same task right after a failure that carried a correction is not
-  counted, since the agent most likely followed the correction rather than the stored rule.
+  version. A success the agent reached by changing a failed call in the same task is not counted,
+  since it didn't follow the stored rule.
 - **Edit scope** limits a rewrite to the clauses the failed prediction relied on, when it cites
   them (`ep.expect(..., clauses=["c2"])`). Automatic expectations from `@mem.wrap` cite none, so
   there the rewriter picks the clause; `HintRewriter` replaces the clause most similar to the
@@ -142,6 +143,9 @@ We tested 8 hosted models on 10 tools whose rules had changed. In long sessions,
 made the corrected call 98% of the time, against 60% for a memory that adds each lesson as a note.
 Keeping bad lessons out but still adding notes reached 74%, so you need both: guard what gets in, and
 replace the old rule. See [Benchmarks](benchmarks.md).
+
+In that test every error said what the right rule was. When it doesn't, relock needs a model to work it
+out, and a model can misjudge. [We measured that too](results/unstated/README.md).
 
 ## Is relock for you?
 

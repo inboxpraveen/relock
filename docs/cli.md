@@ -27,6 +27,7 @@ relock show orders.fetch [--version 1] [--json]
 relock history orders.fetch [--json]         # every version, as clause diffs
 relock pending orders.fetch [--require-review]  # evidence vs. the rewrite threshold, and what was blocked
 relock events [--item REF] [--episode ID] [--type TYPE] [--limit 50] [--json]   # --limit >= 1
+relock attention [--all] [--fail] [--json]   # rules that keep failing and need a person
 relock stats                                 # row counts, to watch growth
 relock impact [--item REF] [--min-samples 5] [--json | --html FILE] [--fail-on-regression]
 ```
@@ -45,6 +46,19 @@ $ relock pending orders.fetch
   ...
 }
 ```
+
+`relock attention` answers the next one, "is there anything I should look at?":
+
+```
+$ relock attention
+stuck     orders.fetch v1  Fetch orders by date
+          failed 2 time(s) since 2026-12-24T09:12:44, evidence 2 of 2 needed
+          last error: ValueError: invalid date '03/14/2026'
+          next: relock edit orders.fetch, let a model write fixes (LLMRewriter), or have the tool say what is right with ToolError(correction=...)
+```
+
+With `--fail` it exits with 1 if there is something, for a scheduled job. `--all` includes rules that have
+failed, but not often enough yet. See [what needs you](production.md#see-what-needs-you).
 
 `relock events` is the audit log: recalls, predictions, confirmations, blocked signals with their
 reasons, rewrites and conflicts. `--type` filters by event type, for example `--type blocked` or
@@ -142,4 +156,5 @@ relock bench [--mode structural|behavioral|both] [--out DIR]
 - `bench` runs [RelapseBench](benchmarks.md).
 
 `serve` and `mcp` take `--llm-base-url`, `--llm-model` and `--llm-api-key` (or `RELOCK_LLM_*`) to
-have a model write rewrites.
+have a model write rewrites, and `--embed-base-url`, `--embed-model` and `--embed-api-key` (or
+`RELOCK_EMBED_*`) to [search by meaning](configuration.md#search).

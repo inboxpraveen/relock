@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "relock-memory"
-version = "0.5.1"
+version = "0.6.0"
 description = "Memory for AI agents that makes corrections stick: when a tool call or test fails, relock fixes the outdated rule instead of adding another note. Python, MCP (Claude Code, Cursor) and HTTP for any language."
 dynamic = ["readme"]
 license = "Apache-2.0"

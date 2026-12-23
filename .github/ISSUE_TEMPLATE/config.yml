@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem privately
+    url: https://github.com/inboxpraveen/relock/security/advisories/new
+    about: Anything that lets untrusted text change a rule. Please don't open a public issue for it.

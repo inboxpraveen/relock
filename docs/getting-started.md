@@ -76,6 +76,8 @@ def get_orders(date: str) -> list[dict]:
 - The wrapper keeps the function's signature and docstring, so agent frameworks build the same
   tool schema. It works on `async def` tools too.
 - Results come back unchanged and exceptions are re-raised unchanged.
+- **If your tool returns its errors** instead of raising them, use
+  [`@mem.wrap(check=checks.no_error())`](python.md#wrap-your-tools).
 - **Any exception counts as a failure**, classified by type: a `ValueError` or an HTTP 422 is a
   real error; a `TimeoutError`, an HTTP 429 or any 5xx is transient and never counts. Interrupts
   and cancellation (`KeyboardInterrupt`, `asyncio.CancelledError`) are not recorded at all.
@@ -165,9 +167,12 @@ llm = relock.OpenAICompatible("http://localhost:8000/v1", model="Qwen/Qwen3-30B-
 mem = relock.Memory("agent.db", rewriter=relock.LLMRewriter(llm))
 ```
 
-The model sees one item, the clause ids and what went wrong, and returns a small JSON edit. If its
-output is invalid after retries, relock falls back to `HintRewriter`. See
-[Rewriters](configuration.md#rewriters).
+The model sees one item, the clause ids and what went wrong. It first decides whether the rule is to
+blame at all: if the agent only mistyped an id, the rule stays as it is. Otherwise it returns a small edit.
+
+It can misjudge, so for rules that matter, [approve each change yourself](production.md#review-changes-before-rollout).
+[How often models get it right](results/unstated/README.md) depends on the model. See
+[Rewriters](configuration.md#rewriters) for the details.
 
 ## Next steps
 

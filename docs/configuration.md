@@ -10,8 +10,9 @@ mem = relock.Memory(
     "agent.db",                         # storage: a path, ":memory:", "postgresql://...", or a store
     policy=relock.WritePolicy(),        # what may change memory, and how much evidence it needs
     rewriter=relock.HintRewriter(),     # who writes the new clause
-    embed=None,                         # optional embeddings for hybrid retrieval
+    embed=None,                         # optional embeddings, to search by meaning as well as by words
     on_event=None,                      # a callback for every ledger event
+    redact=None,                        # a function that removes secrets from text before it is stored
 )
 ```
 
@@ -23,7 +24,7 @@ mem = relock.Memory(
 relock.WritePolicy(
     min_evidence=2.0,            # weighted trusted errors before a rewrite
     inertia=0.5,                 # extra evidence per ln(1 + confirmations) of the current version
-    confirmation_cancels=1.0,    # a later trusted success of the same tool cancels this much pending evidence
+    confirmation_cancels=1.0,    # a trusted success cancels up to this much pending evidence of the same tool
     rewrite_on="observe",        # or "close": rewrite only when the episode ends
     edit_scope="cited",          # replace/remove only clauses the prediction relied on, if it cited any
     max_ops=4,                   # most clause operations in one rewrite
@@ -57,8 +58,9 @@ databases.
 See [review changes before rollout](production.md#review-changes-before-rollout).
 
 **Evidence and weights.** A failure counts with weight `source_weight * class_weight`. Tools and
-verifiers weigh 1 and authenticated users 2. Programmatic and semantic errors weigh 1, unknown
-errors 0.5 and transient errors 0. A rewrite needs
+verifiers weigh 1 and authenticated users 2. Programmatic errors (the call was rejected) and semantic
+errors (the result was wrong) weigh 1. Errors relock can't make sense of weigh 0.5, and outages, which it
+calls transient, 0. A rewrite needs
 `min_evidence + inertia * ln(1 + confirmations)`. `trusted_sources`, `source_weights` and
 `class_weights` can be set too; the [design spec](design.md#admission-trust-gate) has the exact
 admission rules.
@@ -76,7 +78,7 @@ proposes against the policy before anything is written.
 | rewriter | how it writes the fix |
 |---|---|
 | `HintRewriter()` (default) | Deterministic, no model. Applies the `correction` carried by trusted errors: authenticated users first, then the most frequent, then the most recent. It replaces the cited clause, or the most similar clause when none was cited, and adds a clause when nothing is similar. Without a correction it declines, and the evidence waits (see [when it is asked again](design.md#rewriters)). |
-| `LLMRewriter(llm)` | A model reads the item, the evidence and the clause ids, and returns a JSON edit. Invalid output is fed back for up to `max_attempts=3` tries, then it falls back to `HintRewriter` (`fallback=None` for none). |
+| `LLMRewriter(llm)` | A model reads the item, the evidence and the clause ids, and returns a JSON edit. Invalid output is fed back for up to `max_attempts=3` tries, then it falls back to `HintRewriter` (`fallback=None` for none). All of it together takes at most `timeout=120` seconds. |
 | `CallableRewriter(fn)` | Your own function from a `RewriteRequest` to ops. |
 
 `llm` is any `Callable[[str], str]`. `OpenAICompatible` is a dependency-free client for vLLM,
@@ -95,6 +97,18 @@ reasoning off through `extra_body`.
 `OPENAI_API_KEY` is used only when the base URL is `api.openai.com`; it is never sent to another
 endpoint.
 
+### When no error says what is right
+
+If the evidence carries a correction, the model only has to write it into the right clause. If it
+doesn't, the model is first asked what is to blame: a clause, a missing step, or just this one call, such
+as a mistyped id. It may change only what it blames, and when it blames the call, the rule stays as it is
+and the model's reason is kept (`relock attention` shows it).
+
+Models are good at this, and not perfect. In [our test](results/unstated/README.md) with 72 cases, four
+models fixed 25 to 28 of 28 outdated rules and made an unneeded edit to 4 to 18 of 36 procedures that
+were fine. To approve each change yourself, set
+[`require_review=True`](production.md#review-changes-before-rollout).
+
 ### Small open models
 
 The hard part of self-improving memory is credit assignment: which memory caused the failure?
@@ -102,22 +116,51 @@ relock answers that structurally, through the retrieval trace, the cited clauses
 expectation diff. The rewriter only has to make a *local* edit: "here is the item, here is what it
 predicted, here is what happened, rewrite this clause".
 
-The rewrite prompt is built for models around 30B: one item, explicit clause ids, strict JSON and
-one worked example. `<think>` blocks, code fences and chatter around the JSON are tolerated. In the
+The rewrite prompts are built for models around 30B: one item, explicit clause ids, strict JSON and
+a worked example. `<think>` blocks, code fences and chatter around the JSON are tolerated. In the
 [behavioural study](results/models/), each of the 8 models wrote relock's rewrites itself, two of
 them 27B models, and none of the 960 rewrites fell back to `HintRewriter`.
 
 ## Retrieval
 
-Retrieval is BM25 by default, with no dependencies. Only active, unarchived versions are ever
-candidates. `ep.recall(query, kinds=[...], tags=[...])` filters by item kind and tags.
+Only the current version of a rule can be found, never an old or archived one.
+`ep.recall(query, kinds=[...], tags=[...])` filters by item kind and tags.
 
-- **Hybrid search:** pass `embed=`, any `list[str] -> list[vector]` function, and relock fuses
-  BM25 and vector rankings with reciprocal-rank fusion. Items are embedded up to 256 per call. If
-  the function raises, relock logs a warning and that recall uses BM25 alone.
-- **Your own index:** pass `retriever=` with any object that has
-  `rank(query, items, k) -> list[(item, score)]`. `BM25Retriever`, `EmbeddingRetriever` and
-  `HybridRetriever` are exported to build on.
+### Search
+
+By default relock searches by words (BM25), with no dependencies. It matches the forms of a word
+(*refund*, *refunds*, *refunded*), splits names such as `getOrders`, and handles Chinese, Japanese, Korean
+and other languages written without spaces.
+
+**Search for the job, not the message.** "Refund an order" finds the right rule. "Hi, the blue kettle
+arrived broken and I want my money back" often doesn't, because it shares no words with it.
+
+| Who words the search? | What to do |
+|---|---|
+| Your agent, through MCP, `Toolkit` or the LangChain tools | Nothing. The tool tells the model how to word it, and lists the titles of the other rules once per task. |
+| Your code, with a short description of the job | Nothing. |
+| Your code, with the user's message as it is | Turn on embeddings. By words alone, only about one in four of these finds the right rule. |
+
+**Embeddings** search by meaning. They are added to the word search:
+
+```python
+embed = relock.OpenAICompatibleEmbeddings("https://api.openai.com/v1", "text-embedding-3-small")
+mem = relock.Memory("agent.db", embed=embed)
+```
+
+Any OpenAI-compatible endpoint works, local ones included. With no arguments it reads
+`RELOCK_EMBED_BASE_URL`, `RELOCK_EMBED_MODEL` and `RELOCK_EMBED_API_KEY`. `relock serve` and `relock mcp`
+take `--embed-base-url` and `--embed-model`. You can also pass your own function from a list of texts to a
+list of vectors. The model matters: [we compared six](results/search/README.md).
+
+- The text of each rule, and each search, is sent to that endpoint. Rules are sent up to 256 at a time,
+  once per process, and again only when they change.
+- If the endpoint fails, relock logs a warning, searches by words alone, and tries again after 30 seconds.
+
+**Your own index:** pass `retriever=` with any object that has
+`rank(query, items, k) -> list[(item, score)]`. `BM25Retriever`, `EmbeddingRetriever` and
+`HybridRetriever` are exported to build on. `HybridRetriever` adds up scores when each of its retrievers has
+a `relevance` method, as the built-in ones do. Otherwise it combines their rankings by position.
 
 Retrieval holds active items in memory and refreshes only the items that changed. That is
 comfortable into the tens of thousands of items; see [measured scale](production.md#scale).

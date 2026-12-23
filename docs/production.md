@@ -9,6 +9,8 @@ agents, a database that keeps growing, more than one server, and people who need
 - Give each agent its own episode or its own `Toolkit`; in worker threads use `ep.run(fn, ...)`.
   See [several agents, threads and asyncio](python.md#several-agents-threads-and-asyncio).
 - Mark failures whose text comes from outside your system `detail_trusted=False`.
+- If your tools handle secrets or personal data, [keep them out](#keep-secrets-out) of the database.
+- Check [what needs you](#see-what-needs-you) once a day, or let a scheduled job do it.
 - Seed items with `exist_ok=True`, so a restart never overwrites what was learned.
 - For a supervised rollout, [review changes](#review-changes-before-rollout) and
   [compare outcomes](#measure-rewrite-outcomes) before expanding to more agents.
@@ -61,6 +63,26 @@ list the queue again and take it from there.
 
 The review id, actor and reason are stored on the `rewrite` or `review_rejected` event. There is a
 [working example](../examples/04_review_and_impact.py) you can run.
+
+## See what needs you
+
+Most rules look after themselves. Some keep failing, and relock can't tell what the right rule would be.
+Those need a person:
+
+```sh
+relock --db agent.db attention           # what is stuck, why, and what you can do about it
+relock --db agent.db attention --fail    # exits with 1 if there is something: for cron or CI
+```
+
+In Python it is `mem.attention()`, and over HTTP `GET /v1/attention`. Each entry has a state:
+
+| state | meaning |
+|---|---|
+| `stuck` | It failed often enough to be changed, but nobody could work out the fix. Edit the rule, or give relock a model that can. |
+| `review` | A fix is ready and waits for your approval. |
+| `watching` | It has failed, but not often enough yet. Also a rule that a model looked at and found to be right, so that the calls were at fault. Its reason is in `judged`. If the failures go on, the rule becomes `stuck`. |
+
+The command shows only the first two unless you add `--all`.
 
 ## Measure rewrite outcomes
 
@@ -117,6 +139,37 @@ event commit in one transaction. Every version keeps its delta, reason, author a
 the errors that justified it. An observation, its counters, changes to evidence and audit event
 commit together. A proposed rewrite or review follows in a separate transaction so the database
 doesn't hold locks during a model call.
+
+## Keep secrets out
+
+relock stores what it learned from: the task, the searches, what tools returned, and their errors. If those
+can hold secrets or personal data, pass a function that removes them. It runs before anything is stored,
+logged or sent to a model:
+
+```python
+import re
+
+def redact(text: str) -> str:
+    return re.sub(r"\b(sk|pk)_live_\w+", "[key]", text)
+
+mem = relock.Memory("agent.db", redact=redact)
+```
+
+The arguments of a tool call are compared, never stored. An error message can repeat them, though, and it
+goes through `redact` like any other text. Rules you add yourself are stored as you wrote them.
+
+## Keep customers apart
+
+Everyone who uses a database shares its rules. If one customer's corrections must never reach another,
+give each a database of its own. On Postgres a schema per customer does the same job in one database:
+
+```python
+mem = relock.Memory("postgresql://user:password@host/agents?options=-csearch_path%3Dacme")
+```
+
+Create the schema first (`CREATE SCHEMA acme`). relock then creates its tables in it on first use. Each
+`Memory` has its own connection pool, so with many customers open them as needed and `close()` the idle
+ones, or set a small `$RELOCK_PG_POOL_SIZE`.
 
 ## Errors
 
@@ -205,6 +258,10 @@ two columns rather than relying on the absolute numbers. A range is the spread b
 - **Start-up:** the first recall reads every item and builds the index. (The 1 s and 7 s given here
   for 0.4.0 counted only the reading.) `relock serve` does this in
   the background when it starts. In your own process, call `mem.warm()` before taking traffic.
+- **Version 0.6** searches better and does more work per word. On the same laptop its times for start-up,
+  search and wrapped calls were within the run-to-run noise of the version measured here (0.5).
+- **A model that writes fixes** can take seconds. The call that triggers a fix waits for it, up to
+  `LLMRewriter(timeout=120)`. Other calls of the same task, and other agents, carry on.
 - **Threads:** ranking is pure Python, so recalls in one process share one core. At 100,000 items
   that is about 15 recalls a second; run more processes for more.
 - **Bulk writes:** `add_many` stored about 4,000 items a second, against 1,000 with one `add` each.

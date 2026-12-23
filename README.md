@@ -23,15 +23,27 @@
   <a href="docs/benchmarks.md">Benchmarks</a>
 </p>
 
+**relock keeps the instructions your AI agent works by, and fixes them when they turn out to be wrong.**
+When a rule is out of date, relock *replaces* it. It doesn't add a second note next to the old one, so
+your agent only ever sees the current version.
+
+- **Works with** Claude Code, Cursor, VS Code and other tools that support MCP, with agents you write in
+  Python (any framework), and with any other language over HTTP.
+- **Free, open source, and runs on your machine.** Rules live in one file, or in Postgres for a team.
+  There is no account, and nothing leaves your machine unless you connect a hosted AI model.
+- **Quick to try:** `pip install relock-memory` and paste [one example](#see-it-happen). No API key needed.
+- **Tested:** across 8 AI models in long sessions, agents followed a correction **98%** of the time with
+  relock, and **60%** with a memory that adds notes. [See the results](#does-it-work).
+- **Hard to mislead:** a web page, an email or the agent's own opinion can't change a rule. Failed calls,
+  checks you choose and people you have verified can.
+
 ## Sound familiar?
 
 - You told your coding assistant to use `pnpm`. It did, for a while. Then it ran `npm install`.
 - Your `CLAUDE.md`, `AGENTS.md` or Cursor rules are filling up with "IMPORTANT", "actually" and
   "do NOT", and you aren't sure the agent reads them any more.
-- An API your agent calls changed. You fixed the prompt, and it still sends the old format now and
-  then.
-- It apologises, gets it right for the rest of the chat, and starts the next one with the old habit.
-- It learned something wrong from a web page or a flaky test, and now it believes it.
+- An API your agent calls has changed. You fixed the prompt, and it still sometimes sends the old format.
+- Your agent learned something wrong from a web page or an unreliable test, and now it believes it.
 
 It looks like forgetfulness. Often, though, the old instruction is still there. When you correct an
 agent, the usual fix is to **add a note** and leave the old line where it was. Now the agent has been
@@ -97,15 +109,19 @@ Some changes were much harder than others:
 | A database quotes table names differently | 38% | 99% |
 | Page numbers start at 0, and a flaky test suggested a wrong "fix" | 0% | 92% |
 
-On two of the ten tasks, notes did just as well as relock. In this test each error said what the right
-rule was. When yours don't, a model has to work it out, and we haven't measured that yet. The test
-plan and all 11,520 calls are published: [benchmarks](docs/benchmarks.md),
-[full results and caveats](docs/results/models/).
+On two of the ten tasks, notes did just as well as relock. The test plan and all 11,520 calls are
+published: [benchmarks](docs/benchmarks.md), [full results and caveats](docs/results/models/).
+
+**When the error doesn't say what is right**, an AI model can work it out. We tried that with 72 written
+cases, using error messages like those of Postgres, git and Stripe. Four models fixed 25 to 28 of 28
+outdated rules. They also made an unneeded edit to 4 to 18 of 36 procedures that were fine, mostly by
+adding a line of general advice. So if you use a model for this, consider
+[approving each change](#you-stay-in-charge). [The cases and results](docs/results/unstated/README.md) are
+published too.
 
 ## Start with what you already have
 
-relock works next to your agent and doesn't replace it. It is free, open source and runs on your
-machine, with no account to create.
+relock works next to your agent and doesn't replace it.
 
 **Claude Code, Cursor, VS Code or another tool that supports MCP.** Bring in the rules you already
 wrote, then connect relock to your assistant:
@@ -117,9 +133,10 @@ claude mcp add relock -- relock --db /path/to/relock.db mcp --verifier lint="ruf
 ```
 
 Once you have seen the assistant look its rules up in relock, delete them from `CLAUDE.md`, so there is
-only one copy. From then on, when something changes, you replace the rule with `relock edit` and every later session gets the new one.
-relock can also write fixes itself from the output of your linter or tests. That takes a model and a
-little care in choosing the check, which the [MCP guide](docs/mcp.md) explains.
+only one copy. From then on, when something changes, you replace the rule with `relock edit` and every
+later session gets the new one. relock can also write fixes itself from the output of your linter or
+tests. That takes a model and a little care in choosing the check, which the [MCP guide](docs/mcp.md)
+explains.
 
 **A Python agent**, with any framework or your own loop. `pip install relock-memory`, then wrap
 your tools as shown [below](#see-it-happen). [LangChain and LangGraph](docs/python.md#langchain-and-langgraph)
@@ -242,10 +259,21 @@ instructions your agent acts on, and how they change when they turn out to be wr
 By default, nothing the agent reads or says is accepted as a reason to change a rule. Attempts are
 logged, so you can see what tried. The [threat model](docs/design.md#threat-model) covers the limits.
 
+**How does the agent find the right rule?**
+It searches, and the result goes into its prompt. When the agent words the search itself, as it does
+over MCP, four models found the right rule for 86% to 96% of the requests we tried. If your code
+searches with the user's message as it is, [turn on embeddings](docs/configuration.md#search): search by
+words alone finds the right rule for only about one in four of those.
+
 **Will it slow my agent down?**
 Looking up rules is quick: about 14 ms with 20,000 made-up rules on one laptop
-([measurements](docs/production.md#scale)). If a model writes your fixes, the task waits for it when a
-rule is being rewritten, which is rare.
+([measurements](docs/production.md#scale)). If a model writes your fixes, the call that triggers one
+waits for it, which is rare. Other calls carry on.
+
+**Where does my data go?**
+Into the database you name, and nowhere else. If you connect a model to write fixes, or one for search,
+it is sent the text it needs for that. You can [remove secrets](docs/production.md#keep-secrets-out)
+before anything is stored.
 
 **When is it the wrong tool?**
 If you want to remember chats, search documents, or your agent has no tools or tests that can show

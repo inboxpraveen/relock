@@ -34,7 +34,10 @@ New here? The [project README](../README.md) explains the idea in a few minutes,
 | look at what my agent remembers, fix it, or undo a change | [CLI](cli.md) |
 | bring in `CLAUDE.md`, `AGENTS.md` or another tool's memory | [Import an existing memory](cli.md#import-an-existing-memory) |
 | approve changes before they take effect | [Review](production.md#review-changes-before-rollout) |
+| see which rules need my attention | [What needs you](production.md#see-what-needs-you) |
 | see whether the fixes helped | [Measure outcomes](production.md#measure-rewrite-outcomes) |
+| help my agent find the right rule | [Search](configuration.md#search) |
+| keep secrets out, or keep customers apart | [Keep secrets out](production.md#keep-secrets-out), [Keep customers apart](production.md#keep-customers-apart) |
 | decide how quickly it learns, or which model writes the fixes | [Configuration](configuration.md) |
 | run it for real, with logs, retention, Postgres and many agents | [Production](production.md) |
 
@@ -46,6 +49,8 @@ New here? The [project README](../README.md) explains the idea in a few minutes,
 | [OpenAPI](openapi.json) | The HTTP contract (OpenAPI 3.1), for generating typed clients. |
 | [Benchmarks](benchmarks.md) | How we tested it, the results, and how to run the test on your own model. |
 | [Full results](results/models/) | The 8-model study: every table, cost and caveat, and every call. |
+| [Errors that don't say what is right](results/unstated/README.md) | How often a model fixes the rule, and how often it changes one that was fine. |
+| [Search quality](results/search/README.md) | How often the right rule is found, with and without embeddings. |
 
 ## Project
 
@@ -61,7 +66,7 @@ New here? The [project README](../README.md) explains the idea in a few minutes,
 - Turning the fixes a skill has collected into training data for an adapter, so that lasting ones
   can move from memory into the model.
 - Vector search inside Postgres, and ready-made client packages for npm and crates.io.
-- Separate memories per customer, and signed corrections from people.
+- Signed corrections from people.
 
 Ideas, and results on other models, are welcome in
 [issues](https://github.com/inboxpraveen/relock/issues).

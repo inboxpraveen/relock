@@ -1,0 +1,30 @@
+name: Something in relock doesn't work
+description: A wrong result, a crash, or a rule that should have changed and didn't (or the other way round).
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we see it?
+      description: A few lines of code or the commands you ran. A failing test is ideal.
+  - type: textarea
+    id: ledger
+    attributes:
+      label: What does relock say about the rule?
+      description: >-
+        The output of "relock pending KEY" and "relock events --item KEY" usually shows why a rule did or
+        didn't change. Please remove anything private.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      placeholder: relock 0.6.0, Python 3.13, SQLite, Linux
+    validations:
+      required: true

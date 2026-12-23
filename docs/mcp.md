@@ -69,9 +69,9 @@ relock --db /path/to/relock.db add "Run the tests" "Run the tests with pytest -q
 | tool | what it does |
 |---|---|
 | `relock_begin(task)` | Starts an episode for a new task. |
-| `relock_recall(query)` | Returns matching procedures with item and clause ids. Recalled items become editable. |
+| `relock_recall(query)` | Returns matching procedures with item and clause ids. Recalled items become editable. The first recall of a task also lists the titles of up to 50 others, in case one of them fits better. |
 | `relock_expect(item, prediction, clause_ids?, tool?)` | States what the agent expects before it relies on a procedure. Returns an expectation id. |
-| `relock_verify(expectation_id, verifier)` | The server runs a configured verifier and resolves the expectation from its exit code. This is the trusted path. |
+| `relock_verify(expectation_id, verifier)` | The server runs a configured verifier and resolves the expectation from its exit code. This is the trusted path. If this rewrites the procedure, the answer includes the new version. |
 | `relock_report(expectation_id, outcome, ...)` | The agent's own account of what happened, with `outcome` `confirmed` or `failed`. Logged; never rewrites memory by default. |
 | `relock_history(item)` | Every version of an item and what changed. |
 | `relock_end()` | Finishes the task and re-locks. |
@@ -93,8 +93,12 @@ default:
 
 The agent can only pick a verifier by name. The server runs the command and reads the exit code
 itself. Two red runs are enough evidence to rewrite a new rule; one that has passed many times needs
-more. What the agent writes in its tool calls never reaches the rewriter. The verifier's output does, because the [LLM rewriter](configuration.md#rewriters)
-works out the fix from it. (The default rewriter needs no model, but it only applies a correction
+more. If the check turns green after the assistant changed something, the red run still counts: the
+assistant had to work around the rule. If it turns green with nothing changed, the red run was a fluke and
+is dropped. (relock compares the state of the git work tree. Outside a git repository it can't tell, and
+the red run counts.) What the agent writes in its tool calls never reaches the rewriter. The verifier's output does, because the [LLM rewriter](configuration.md#rewriters)
+works out the fix from it. It is first asked whether the rule is to blame at all, and leaves it alone if
+not. (The default rewriter needs no model, but it only applies a correction
 that came with the failure, and a verifier doesn't give one.) That output can include text the agent influenced,
 such as messages in tests it wrote, so review rewrites made this way (`relock history`). Where the
 agent can edit what a verifier prints, start the server with `--untrusted-verifier-output`: a red
@@ -124,6 +128,7 @@ text. Don't use it where the agent reads untrusted content.
 | `--idle-timeout S` | 1800 | Re-lock an episode after this many idle seconds; 0 disables. |
 | `-k N` | 3 | Items per recall. |
 | `--llm-base-url`, `--llm-model`, `--llm-api-key` | hint rewriter | An OpenAI-compatible model to write rewrites. Also read from `RELOCK_LLM_*`. |
+| `--embed-base-url`, `--embed-model`, `--embed-api-key` | off | An OpenAI-compatible embeddings model, to [search by meaning](configuration.md#search) too. Also read from `RELOCK_EMBED_*`. |
 | `--transport` | `stdio` | `stdio`, `sse` or `streamable-http`. The server holds one episode at a time, so serve a single client from each server; it warns on the network transports. |
 
 The database is `--db` (before or after `mcp`), or `$RELOCK_DB`, or `./relock.db`. CI tests the
