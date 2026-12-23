@@ -14,7 +14,9 @@ Three pieces:
 from __future__ import annotations
 
 import logging
+import sys
 import threading
+from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
@@ -29,7 +31,30 @@ from ..memory import Memory
 from ..signals import is_control_flow
 from .toolkit import Toolkit
 
+try:
+    from langchain_core.runnables.config import var_child_runnable_config
+except ImportError:  # pragma: no cover - then calls are told apart by their arguments
+    var_child_runnable_config = None  # type: ignore[assignment]
+
 log = logging.getLogger("relock_memory")
+
+_CERTAIN = sys.version_info >= (3, 11)  # before, LangChain couldn't give an async tool a context of its own
+
+
+def _belongs_to(run_id: UUID) -> Callable[[], bool | None]:
+    """Whether the running code was started by this tool run. LangChain gives every tool a config that
+    names its run, for the runs the tool starts itself."""
+
+    def here() -> bool | None:
+        try:
+            parent = getattr((var_child_runnable_config.get() or {}).get("callbacks"), "parent_run_id", None)
+        except Exception:  # not set, or another version of LangChain
+            return None
+        if parent == run_id:
+            return True
+        return False if parent is not None and _CERTAIN else None
+
+    return here
 
 
 class _Recorder:
@@ -61,7 +86,8 @@ class _Recorder:
         if not exps:
             return None
         args = kwargs.get("inputs")
-        claim = Claim(ep, name, exps, input_str if args is None else args)
+        claim = Claim(ep, name, exps, input_str if args is None else args, _belongs_to(run_id),
+                      _CERTAIN and var_child_runnable_config is not None)
         ep._claim_tool(claim)  # a @mem.wrap inside this tool leaves the recording to us, unless it has a check
         with self._lock:
             self._runs[run_id] = claim

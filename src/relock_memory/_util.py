@@ -10,7 +10,9 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from typing import Any
 
 _ID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"  # Crockford-ish base32, lowercase
@@ -191,29 +193,48 @@ Call = tuple[str, bool]
 _PIECE = 5_000
 
 
-def _pieces(value: Any, default: Callable[[Any], str] | None, depth: int = 3) -> Iterator[str]:
-    """``value`` as text, a very long list in pieces. The JSON encoder holds the interpreter until it is
-    done, so in one go, a tool called with a large table would stop every other thread and the event loop."""
-    if isinstance(value, (list, tuple)) and len(value) > _PIECE:
-        yield "["
-        for at in range(0, len(value), _PIECE):
-            yield json.dumps(value[at:at + _PIECE], sort_keys=True, default=default)
-        yield "]"
-    elif depth and isinstance(value, (list, tuple)) and len(value) <= 50:
-        yield "["
-        for v in value:
-            yield from _pieces(v, default, depth - 1)
-            yield ","
-        yield "]"
-    elif depth and isinstance(value, dict) and len(value) <= 50 and all(isinstance(k, str) for k in value):
-        yield "{"
-        for k in sorted(value):
-            yield json.dumps(k) + ":"
-            yield from _pieces(value[k], default, depth - 1)
-            yield ","
-        yield "}"
-    else:
+def _weight(value: Any, depth: int = 4) -> int:
+    """About how many values ``value`` holds. Of a long list or dict, a few entries stand for the rest."""
+    if isinstance(value, str):
+        return 1 + len(value) // 50
+    if not depth or not value or not isinstance(value, (list, tuple, dict)):
+        return 1
+    n = len(value)
+    step = 1 if n <= (50 if depth > 2 else 5) else n // 5
+    sample = list(islice(value.values(), 0, None, step) if isinstance(value, dict) else value[::step])
+    return 1 + n * sum(_weight(v, depth - 1) for v in sample) // len(sample)
+
+
+def _pieces(value: Any, default: Callable[[Any], str] | None) -> Iterator[str]:
+    """``json.dumps(value, sort_keys=True)`` in pieces. The encoder holds the interpreter until it is done,
+    so in one go, a tool called with a large table would stop every other thread and the event loop."""
+    weight = _weight(value)
+    if weight <= _PIECE:
         yield json.dumps(value, sort_keys=True, default=default)
+        return
+    if isinstance(value, str):
+        yield '"'
+        for at in range(0, len(value), 50 * _PIECE):
+            yield json.dumps(value[at:at + 50 * _PIECE])[1:-1]
+        yield '"'
+        return
+    keys = sorted(value) if isinstance(value, dict) else None
+    entries = value if keys is None else keys
+    step = max(1, len(entries) * _PIECE // weight)
+    yield "[" if keys is None else "{"
+    for at in range(0, len(entries), step):
+        if at:
+            yield ", "
+        part = entries[at:at + step]
+        if step > 1:
+            yield json.dumps(part if keys is None else {k: value[k] for k in part}, sort_keys=True,
+                             default=default)[1:-1]
+        elif keys is None:
+            yield from _pieces(part[0], default)
+        else:
+            yield json.dumps({part[0]: 0})[1:-2]  # '"key": '
+            yield from _pieces(value[part[0]], default)
+    yield "]" if keys is None else "}"
 
 
 def call_key(args: Any, *, plain: bool = False) -> Call | None:
@@ -249,9 +270,58 @@ def same_call(a: Call | None, b: Call | None) -> bool | None:
     return False if a[1] and b[1] else None
 
 
+CLEAN: ContextVar[Callable[[str], str] | None] = ContextVar("relock_clean", default=None)
+"""What removes secrets from a text (``Memory(redact=...)``) while an outcome is recorded. Whoever
+shortens a text has to apply it first: half a secret isn't recognised any more."""
+
+_SPARE = 1_000_000
+
+
 def short_repr(value: Any, limit: int = 400) -> str:
-    try:
-        text = value if isinstance(value, str) else json.dumps(value, default=repr, ensure_ascii=False)
-    except Exception:
-        text = repr(value)
-    return truncate(text, limit)
+    clean = CLEAN.get()
+    if isinstance(value, str):
+        text = value[:limit + _SPARE]
+    else:
+        try:
+            head = _head(value, limit)
+            text = json.dumps(head if clean is None else _each_text(head, clean), default=repr, ensure_ascii=False)
+        except Exception:
+            text = repr(value)
+    return truncate(text if clean is None else clean(text), limit)
+
+
+def _head(value: Any, limit: int) -> Any:
+    """What the first ``limit`` characters of a value can show. The rest of a large table needn't be
+    turned into text only to be cut off."""
+    left = limit  # every entry takes at least one character
+
+    def take(v: Any, depth: int) -> Any:
+        nonlocal left
+        left -= 1
+        if depth and isinstance(v, dict):
+            out = {}
+            for k, x in v.items():
+                if left <= 0:
+                    break
+                out[k] = take(x, depth - 1)
+            return out
+        if depth and isinstance(v, (list, tuple)):
+            items = []
+            for x in v:
+                if left <= 0:
+                    break
+                items.append(take(x, depth - 1))
+            return items
+        return v
+
+    return take(value, 8)
+
+
+def _each_text(value: Any, clean: Callable[[str], str], depth: int = 64) -> Any:
+    if isinstance(value, str):
+        return clean(value)
+    if depth and isinstance(value, dict):
+        return {clean(k) if isinstance(k, str) else k: _each_text(v, clean, depth - 1) for k, v in value.items()}
+    if depth and isinstance(value, (list, tuple)):
+        return [_each_text(v, clean, depth - 1) for v in value]
+    return value

@@ -306,7 +306,7 @@ def test_langchain_handler_ignores_interrupts(mem, orders):
         run = uuid4()
         handler.on_tool_start({"name": "get_orders"}, "{}", run_id=run)
         handler.on_tool_error(GraphInterrupt("pause"), run_id=run)
-        assert not ep._tool_claimed("get_orders")
+        assert not ep._claims
     assert mem.store.errors(item.id) == []
 
 

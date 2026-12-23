@@ -74,9 +74,8 @@ exception counts as a failure. The wrapper:
 
 - compares the arguments of a failed call with the next one, to tell a fluke from a rule the agent had to
   [work around](design.md#admission-trust-gate). Arguments are never stored;
-- records streaming tools (generators) when they finish, and functions that return a task or a coroutine
-  when that ends;
-
+- records streaming tools (generators) when they finish, and functions that return a coroutine when that
+  ends. A function that returns a task or another future isn't recorded: make it an `async def` that awaits it;
 - keeps the signature, docstring and `async`-ness, so framework tool schemas don't change;
 - returns results and re-raises exceptions unchanged;
 - logs a problem it hits while recording an outcome instead of raising it, so your agent sees the

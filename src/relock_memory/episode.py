@@ -22,13 +22,20 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
-from ._util import Call, call_key, new_id, same_call, short_repr, truncate
+from ._util import CLEAN, Call, call_key, new_id, same_call, short_repr, truncate
 from .checks import as_check, returned_error, succeeds
 from .delta import DeltaError, apply, validate
 from .delta import diff as clause_diff
 from .policy import WritePolicy
 from .rewriters import LLM_CALL_FAILED, Evidence, Proposal, RewriteRequest
-from .signals import ErrorClass, Signal, Source, classify_exception, classify_message
+from .signals import (
+    ErrorClass,
+    Signal,
+    Source,
+    classify_exception,
+    classify_message,
+    is_control_flow,
+)
 from .types import (
     ConflictError,
     Decision,
@@ -93,6 +100,9 @@ class Claim:
     tool: str
     expectations: list[Expectation]
     args: Any = None
+    here: Callable[[], bool | None] = lambda: None
+    """Whether the running code belongs to this call: ``None`` if the framework doesn't say."""
+    certain: bool = False  # the framework always says so inside its own calls
     taken: bool = False  # by the wrapper, or by the callback itself once the call has ended
 
 
@@ -145,12 +155,15 @@ class Episode:
         try:
             self.close()
         finally:
-            if self._token is not None:
-                try:
-                    self.memory._ctx.reset(self._token)
-                except ValueError:  # exited in a different context (e.g. another task)
-                    self.memory._ctx.set(None)
-                self._token = None
+            self._deactivate()
+
+    def _deactivate(self) -> None:
+        if self._token is not None:
+            try:
+                self.memory._ctx.reset(self._token)
+            except ValueError:  # exited in a different context (e.g. another task)
+                self.memory._ctx.set(None)
+            self._token = None
 
     async def __aenter__(self) -> Episode:
         return self.__enter__()
@@ -159,8 +172,11 @@ class Episode:
         """Like leaving a plain ``with``, but the store (and a rewrite at close) never holds up the loop."""
         try:
             await self.aclose()
+        except BaseException:  # cancelled, perhaps before a thread got to it: it is closed all the same
+            self.memory._in_background(self.close)
+            raise
         finally:
-            self.__exit__(exc_type, exc, tb)  # already closed: this only restores the context
+            self._deactivate()
 
     def __repr__(self) -> str:
         state = "closed" if self.closed else "open"
@@ -403,8 +419,22 @@ class Episode:
 
     def _take(self, expectation: Expectation | str, result: Any = _MISSING, *,
               error: BaseException | str | None = None, signal: Signal | None = None, matched: bool | None = None,
-              args: Any = _MISSING, _call: Callable[[], Call | None] | None = None) -> tuple[Observation, str | None]:
+              **call: Any) -> tuple[Observation, str | None]:
         """Record an outcome. The second value is the item that still needs a decision, if any."""
+        if signal is None and matched is None and isinstance(error, BaseException) and is_control_flow(error):
+            self._ensure_open()
+            exp = self._expectation(expectation)
+            why = f"{type(error).__name__} is not an outcome; the prediction stays open"
+            return Observation(exp.id, False, why, Decision(Verdict.IGNORED, why, exp.item_id, exp.version)), None
+        token = CLEAN.set(None if self.memory.redact is None else self.memory._redacted)
+        try:
+            return self._record(expectation, result, error=error, signal=signal, matched=matched, **call)
+        finally:
+            CLEAN.reset(token)
+
+    def _record(self, expectation: Expectation | str, result: Any, *, error: BaseException | str | None,
+                signal: Signal | None, matched: bool | None, args: Any = _MISSING,
+                _call: Callable[[], Call | None] | None = None) -> tuple[Observation, str | None]:
         if _call is None and args is not _MISSING:
             _call = functools.partial(call_key, args)
         self._ensure_open()
@@ -543,9 +573,13 @@ class Episode:
         return exp
 
     def _ignore_success(self, exp: Expectation, signal: Signal, reason: str, outcome: dict[str, Any],
-                        why: str) -> Observation:
+                        why: str, flukes: list[str] | None = None) -> Observation:
         self._record_outcome(exp, signal, outcome, "confirm_ignored",
-                             {"expectation_id": exp.id, "source": signal.source.value, "reason": why})
+                             {"expectation_id": exp.id, "source": signal.source.value, "reason": why,
+                              **({"cancelled": flukes} if flukes else {})})
+        if flukes:
+            self.store.set_error_status(flukes, "cancelled", "the same call worked later in the task",
+                                        only_from="pending")
         return Observation(exp.id, True, reason, Decision(Verdict.IGNORED, why, exp.item_id, exp.version))
 
     def _on_confirm(self, exp: Expectation, signal: Signal, reason: str, outcome: dict[str, Any],
@@ -561,14 +595,15 @@ class Episode:
         if len(rows) == EVIDENCE_PAGE:  # other episodes' newer errors can push this one's off the page
             own = self.store.recent_pending(exp.item_id, exp.version, EVIDENCE_PAGE, episode_id=self.id)
         channel = _channel(exp.tool, signal.data)
-        retried, fixed = self._judge_success(
+        retried, fixed, changed = self._judge_success(
             [e for e in eligible_evidence(own[::-1], self.policy, for_confirmation=True) if _heard_on(e, channel)], call)
-        if fixed and not retried:
+        if changed:
             # This task already failed here, and it now works because the agent changed the call.
             # Counting that for the stored procedure would cancel the evidence and raise the
             # threshold, so a rule that every task has to work around would never be corrected.
+            # If the changed call itself failed at first, that was a fluke.
             return self._ignore_success(exp, signal, reason, outcome, "success after a corrected failure in this "
-                                        f"episode ({fixed[-1]}); not counted as a confirmation")
+                                        f"episode ({fixed[-1]}); not counted as a confirmation", retried)
         cancel = list(retried)
         if not fixed:
             own_ids = {e["id"] for e in own}
@@ -585,12 +620,13 @@ class Episode:
         return Observation(exp.id, True, reason, d)
 
     def _judge_success(self, own: list[dict[str, Any]], call: Callable[[], Call | None] | None,
-                       ) -> tuple[list[str], list[str]]:
+                       ) -> tuple[list[str], list[str], bool]:
         """What a success says about this task's own earlier failures of the same tool.
 
         Returns the ids of those it shows to be flukes (the very same call works now), and of
         those the agent got past by changing the call. A failure that is in neither list may be
-        either, and is damped like any other task's.
+        either, and is damped like any other task's. The third value says whether the call that
+        works is a changed one: the one that failed first is taken to be what the rule led to.
         """
         retried: list[str] = []
         fixed: list[str] = []
@@ -604,7 +640,8 @@ class Episode:
                   # A definite error fails the same way every time, so the call must have changed.
                   or e["error_class"] in (ErrorClass.PROGRAMMATIC.value, ErrorClass.SEMANTIC.value)):
                 fixed.append(e["id"])
-        return retried, fixed
+        changed = bool(fixed) and next(e["id"] for e in own if e["id"] in (*retried, *fixed)) in fixed
+        return retried, fixed, changed
 
     def _superseded(self, exp: Expectation) -> bool:
         """Whether this episode already knows a newer version than the one the prediction was for."""
@@ -809,6 +846,8 @@ class Episode:
                            and (trusts_agent or _by_agent(current) or not _by_agent(i)))
         # Nor does fixing an agent's own item settle the failures of the others.
         settles = {i.id for i in known.values() if trusts_agent or not _by_agent(current) or _by_agent(i)}
+        if authoritative or not all(siblings):
+            settles = set()  # this evidence is about this item: it explains nothing about the others
         request = RewriteRequest(
             others=others,
             item=current,
@@ -951,7 +990,11 @@ class Episode:
             known = {c.id for c in current.clauses}
             if current.archived or not known.issuperset(clauses or ()):
                 return obs  # what it was about is gone: the caller has to look again
-            self.use(item_id)
+            with self._lock:  # it may be corrected at its new version, which the model hasn't read
+                seen = self._shown.get(item_id)
+                self.use(item_id)
+                if seen is not None:
+                    self._shown[item_id] = seen
         raise AssertionError("unreachable")  # pragma: no cover
 
     def check(self, target: str | Item | Hit, passed: bool, message: str = "", *,
@@ -1072,20 +1115,32 @@ class Episode:
                     self._expectations[e.id] = replace(e, check=check)
             return [self._expectations.get(e.id, e) for e in exps]
 
-    def _take_over(self, tool: str, given: dict[str, Any]) -> list[Expectation]:
-        """What a framework callback bound for the call of ``tool`` with the arguments ``given`` that is
-        running in this context. The caller records the outcome instead."""
+    def _claimed(self, tool: str, given: Callable[[], dict[str, Any]]) -> tuple[bool, Claim | None]:
+        """Whether the running call of ``tool``, with the arguments ``given()``, is one that a framework
+        callback records, and which one, as far as that can be told."""
         with self._lock:
-            waiting = [c for c in self._claims.get(tool, ()) if not c.taken]
-            here = CLAIM.get()  # not set when the framework ran the callback in a context of its own
-            claim = next((c for c in waiting if c is here), None)
-            if claim is None and len(self._claims.get(tool, ())) > 1:
-                # Parallel calls: go by the arguments. Another call may have been refused before it got
-                # here, and its failure is the callback's to record.
-                claim = next((c for c in waiting if _same_arguments(c.args, given)), None)
-            elif claim is None and waiting:
-                claim = waiting[0]
-            if claim is None:
+            claims = list(self._claims.get(tool, ()))
+        if not claims:
+            return False, None
+        own = CLAIM.get()  # not set when the framework ran the callback in a context of its own
+        here = [c is own or c.here() for c in claims]
+        if True in here:
+            return True, claims[here.index(True)]
+        unsure = [c for c, h in zip(claims, here) if h is None]
+        if not unsure:
+            return False, None  # called directly, while the framework runs the same tool elsewhere
+        if len(claims) == 1 and not claims[0].certain:
+            return True, claims[0]
+        # Go by the arguments. Another of the calls may have been refused before it got here, and its
+        # failure is the callback's to record.
+        args = given()
+        claim = next((c for c in unsure if not c.taken and _same_arguments(c.args, args)), None)
+        return claim is not None or not all(c.certain for c in unsure), claim
+
+    def _take_over(self, claim: Claim) -> list[Expectation]:
+        """What the framework's callback bound for this call. The caller records the outcome instead."""
+        with self._lock:
+            if claim.taken:
                 return []
             claim.taken = True
             return claim.expectations
@@ -1099,8 +1154,9 @@ class Episode:
             return still
 
     def _release_bindings(self, exps: list[Expectation]) -> None:
-        with self._lock:
-            self._in_flight.difference_update(exp.id for exp in exps)
+        # Without the lock: a cancelled task calls this on the event loop, while another thread may hold
+        # the lock for as long as a model takes. Removing ids from a set is one step anyway.
+        self._in_flight.difference_update([exp.id for exp in exps])
 
     # A framework callback that records a tool's outcome itself (LangChain's handler) claims the
     # tool for the duration of the call, so a @mem.wrap inside the same tool doesn't record it again.
@@ -1118,10 +1174,6 @@ class Episode:
                 self._claims.pop(claim.tool, None)
             taken, claim.taken = claim.taken, True
             return taken
-
-    def _tool_claimed(self, tool: str) -> bool:
-        with self._lock:
-            return bool(self._claims.get(tool))
 
     def _observe_quietly(self, exps: list[Expectation], **kwargs: Any) -> list[Observation]:
         taken = []
@@ -1187,7 +1239,9 @@ _RAISED = "rewriter raised"
 def _same_arguments(asked: Any, given: dict[str, Any]) -> bool:
     """Whether a tool got what a framework was asked to call it with. It may have added defaults."""
     try:
-        return isinstance(asked, dict) and all(k in given and bool(given[k] == v) for k, v in asked.items())
+        # The framework may also have converted them: "2026-03-01" to a date.
+        return isinstance(asked, dict) and all(k in given and (bool(given[k] == v) or str(given[k]) == str(v))
+                                               for k, v in asked.items())
     except Exception:  # arguments that can't be compared
         return False
 

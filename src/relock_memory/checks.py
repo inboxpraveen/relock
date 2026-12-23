@@ -50,7 +50,7 @@ _ERROR_TEXT = re.compile(r"\s*(?:error|exception|failed|failure)\b\s*[:(-]|\s*tr
 _ERROR_STATUS = frozenset({"error", "failed", "failure"})
 
 
-_ERROR_SHOWN = 2000  # cut further only after `redact`, which wouldn't recognise half a secret
+_ERROR_SHOWN = 2000
 
 
 def returned_error(result: Any) -> tuple[str, bool] | None:
@@ -58,8 +58,10 @@ def returned_error(result: Any) -> tuple[str, bool] | None:
 
     The second value says whether the result states it outright (MCP's ``isError``), or only has
     the shape of one: ``{"error": "..."}``, ``{"ok": false}``, ``"Error: ..."``. A record *about* a
-    failure, such as a job's status, has that shape too.
+    failure, such as a job's status, has that shape too. Text never states it outright, whatever it
+    says: it may be a web page or a file that the tool has fetched.
     """
+    outright = not isinstance(result, str)
     if result is None or isinstance(result, (bool, int, float, bytes, list, tuple, set)):
         return None
     if isinstance(result, str):
@@ -79,7 +81,7 @@ def returned_error(result: Any) -> tuple[str, bool] | None:
         return None
     if any(f is True for f in flags):
         content = result.get("content", result) if is_dict else getattr(result, "content", result)
-        return short_repr(content, _ERROR_SHOWN), True
+        return short_repr(content, _ERROR_SHOWN), outright
     if not is_dict:
         return None
     for key in ("error", "errors"):

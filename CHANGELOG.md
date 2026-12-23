@@ -16,7 +16,7 @@ and fixed what went wrong. The database schema is unchanged, and 0.5 can still o
 - **When several rules share a tool**, one failure fixes the rule that was wrong. Before, the correction
   could be added to all of them.
 - **More kinds of tool failure are seen:** an async tool called with the wrong arguments, a function that
-  returns a task or a generator that fails later, and a returned error after the agent had stated a
+  returns a coroutine or a generator that fails later, and a returned error after the agent had stated a
   prediction.
 - **A verified person can correct the agent more than once in a task.** Each correction is applied at once,
   also while another fix is being written. Before, the second one waited, and one could be lost.
@@ -70,7 +70,8 @@ and fixed what went wrong. The database schema is unchanged, and 0.5 can still o
   `require_review=True`.
 - **A clear rejection given as text counts in full**, so it takes two failures rather than four.
 - **A result that looks like an error no longer counts as a success**, such as `{"error": "..."}` or
-  `"Error: ..."`. Without a `check` it counts neither way, and a warning says so once per tool.
+  `"Error: ..."`. Without a `check` it counts neither way, and a warning says so once per tool. The same goes
+  for a function that returns a task or another future, since relock can't see how that ends.
 - **Search results can come in a different order.** To keep the old matching of words, pass
   `retriever=relock.BM25Retriever(tokenizer=...)` with your own function.
 - A rule that `render(budget_tokens=...)` cut from the prompt gets no outcomes.
@@ -87,7 +88,9 @@ and fixed what went wrong. The database schema is unchanged, and 0.5 can still o
 - Text an agent taught (with `allow_teach`) can't influence how a rule that a person wrote is fixed.
 - An embeddings endpoint that is down no longer slows down every search, and one bad vector, or one rule
   that is too long to embed, no longer breaks the search by meaning for all the others.
-- Cancelled async calls no longer leave predictions open.
+- Cancelled async calls no longer leave predictions reserved. A cancellation or an interrupt that you report
+  yourself is no longer a failure.
+- A wrapped tool inside `functools.partial` or a decorator is recorded once, also if it is wrapped again.
 - Exports rebuild the exact prompt when a tool serves several rules.
 
 ## 0.5.1 - 2026-12-17

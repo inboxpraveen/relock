@@ -15,6 +15,8 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
+from ._util import CLEAN
+
 
 class Source(str, Enum):
     """Who produced the feedback."""
@@ -315,6 +317,7 @@ _QUOTED_CODE = re.compile(
     r"|['\"][\w.-]{1,60}['\"](?= (?:must|should|is|was|does|cannot|can't)\b)"  # 'timeout' is a required property
     r"|\b(?:argument|parameter|option|field|property|key|setting)s?\b[ :=]*[`'\"]?-{0,2}\w*time_?out\w*"
     r"|(?<![\w-])--[a-z][\w-]*"  # a command's flag: --timeout
+    r"|(?<=\bno such column: )[\w.]+|(?<=\bno such table: )[\w.]+|(?<=\bhas no column named )\w+"
     r"|[\w.@-]*[/\\][\w./\\@-]*\w|\b[\w-]+\.(?:[cm]?[jt]sx?|py|rs|go|java|kt|rb|php|cs|cpp|c|h|sql|sh|ya?ml|json|toml)\b",
     re.IGNORECASE | re.MULTILINE)
 # A status code right at the start counts only if a reason, JSON or nothing follows: not "500 passed, 1 failed".
@@ -325,7 +328,9 @@ _TRANSIENT_MESSAGE = re.compile(
     r"\btimed[ -]?out\b|\brate[ -]?limit|\brate exceeded\b|\btoo many (?:requests|connections|clients)\b|\bthrottl|\boverloaded\b"
     r"|\b(?:temporarily|service|currently) una(?:vailable|ble)\b|\b(?:temporarily|currently) (?:down|offline)\b"
     r"|\b(?:under|for) (?:scheduled |planned )?maintenance\b|\btemporary (?:failure|error|issue|problem|outage)\b"
-    r"|\btry again (?:later|in|shortly)\b|\b(?:bad gateway|gateway time-?out|internal server error|internalerror)\b"
+    r"|\btry again (?:later|shortly|soon)\b|\btry again in (?:about |around |~)?(?:(?:an?|a few|one|some|several) "
+    r"(?:seconds?|minutes?|hours?|days?|moments?|while|bit)\b|\d[\d.,:]* ?(?:ms|[smhd]|seconds?|secs?|minutes?|mins?"
+    r"|hours?|hrs?|days?)(?![a-z]))|\b(?:bad gateway|gateway time-?out|internal server error|internalerror)\b"
     r"|\bconnection (?:was |is |has been )?(?:reset|refused|aborted|closed|lost|terminated|timed)\b|\blost connection\b"
     r"|\bconnection to [^\n]{1,80} was refused\b|\bfailed to establish a new connection\b|\bupstream connect error\b"
     r"|\bsocket hang up\b|\bfetch failed\b|\bclosed (?:the )?connection\b|\bhas gone away\b|\bname resolution\b"
@@ -424,6 +429,9 @@ def _only(exc: BaseException) -> BaseException:
 def _described(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {exc}"
     stderr = _stderr(exc)
+    clean = CLEAN.get()
+    if stderr and clean is not None:  # before it is cut
+        stderr = clean(stderr[-1_000_000:])
     if stderr:  # "returned non-zero exit status 1" alone tells a rewriter nothing
         tail = stderr[-1000:]
         if len(stderr) > 1000:  # cut between words: `redact` wouldn't recognise half a secret
@@ -482,7 +490,9 @@ def is_control_flow(exc: BaseException | None) -> bool:
         return False
     if not isinstance(exc, Exception):
         return True
-    return any(c.__name__ in _CONTROL_FLOW for c in type(exc).__mro__)
+    members = _members(exc)
+    return (any(c.__name__ in _CONTROL_FLOW for c in type(exc).__mro__)
+            or (bool(members) and all(is_control_flow(e) for e in members)))
 
 
 def _status_code(exc: BaseException) -> int | None:

@@ -120,11 +120,14 @@ def _still_to_come(result: Any) -> bool:
             or isinstance(result, Future))
 
 
-def _runs_here(future: Any) -> bool:
-    try:
-        return future.get_loop() is asyncio.get_running_loop()
-    except RuntimeError:  # no loop is running in this thread
-        return False
+def _wrapped_inside(wrappers: weakref.WeakSet[Callable[..., Any]], fn: Any) -> Any:
+    """The wrapped tool that ``fn`` is, or calls: through ``functools.partial`` or decorators that use
+    ``functools.wraps``."""
+    for _ in range(20):
+        if fn is None or _is_wrapper(wrappers, fn):
+            return fn
+        fn = fn.func if isinstance(fn, functools.partial) else getattr(fn, "__wrapped__", None)
+    return None
 
 
 def _given(signature: inspect.Signature | None, args: Any, kwargs: Any) -> dict[str, Any]:
@@ -367,13 +370,28 @@ class Memory:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return fn(*args, **kwargs)
+        call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+        return await loop.run_in_executor(self._pool(which), call)
+
+    def _pool(self, which: int) -> ThreadPoolExecutor:
         with self._open_lock:
             if self._threads is None or self._threads[0] != os.getpid():  # threads don't survive a fork
                 self._threads = (os.getpid(), ThreadPoolExecutor(16, thread_name_prefix="relock"),
                                  ThreadPoolExecutor(64, thread_name_prefix="relock-write"))
-            pool = self._threads[which]
-        call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
-        return await loop.run_in_executor(pool, call)
+            return self._threads[which]
+
+    def _in_background(self, fn: Callable[[], Any]) -> None:
+        """Run a blocking call with nobody waiting for it: after a cancellation nothing may be awaited."""
+        def work() -> None:
+            try:
+                fn()
+            except Exception:
+                self._log_failure("relock failed to finish its work after a cancellation")
+
+        try:
+            self._pool(2).submit(contextvars.copy_context().run, work)
+        except RuntimeError:  # no new threads: the interpreter is shutting down
+            work()
 
     def _active_items(self) -> Snapshot:
         """Active, unarchived items, cached until any process changes memory content.
@@ -676,6 +694,15 @@ class Memory:
         log.warning("relock: could not record the outcome of tool %r (%s: %s); the tool ran normally. "
                     "(Logged once per tool and error type.)", tool, type(error).__name__, error)
 
+    def _note_unfollowed(self, tool: str, result: Any) -> None:
+        """Say (once per tool) that what a tool returned can't be followed to its end."""
+        with self._open_lock:
+            if (tool, "unfollowed") in self._bind_warned:
+                return
+            self._bind_warned.add((tool, "unfollowed"))
+        log.warning("relock: tool %r returned a %s, and how that ends can't be recorded. Make the tool an `async def` "
+                    "that awaits it. (Logged once per tool.)", tool, type(result).__name__)
+
     def _note_returned_error(self, tool: str, text: str) -> None:
         """Say (once per tool) that a returned error was neither a success nor a failure."""
         with self._open_lock:
@@ -957,9 +984,17 @@ class Memory:
             raise TypeError(f"mem.wrap needs a function or other callable, not {type(fn).__name__}")
         if isinstance(items, str):
             items = [items]
-        if _is_wrapper(self._wrappers, fn):  # already wrapped by this memory: wrapping again would record twice
-            if (name is None or name == fn.__relock_tool__) and items is None and check is None:
+        inside = _wrapped_inside(self._wrappers, fn)  # recorded there already: twice would be wrong
+        if inside is not None and (name or inside.__relock_tool__) == inside.__relock_tool__:
+            if items is None and check is None:
                 return fn
+            if inside is not fn:
+                log.warning("relock: %r already contains the wrapped tool %r, which records it, so the items= or check= "
+                            "given here is not used. Give it to the first mem.wrap instead.", fn, inside.__relock_tool__)
+                return fn
+        if inside is not None and inside is fn:  # the same function with other settings
+            items = items if items is not None else inside.__relock_items__
+            check = check if check is not None else inside.__relock_check__
             fn = fn.__wrapped__
         tool = name or _tool_name(fn)
         refs = list(items) if items else None
@@ -977,12 +1012,14 @@ class Memory:
             exps: list[Any] = []
             if ep is None:
                 memory._note_unbound(tool)
-            elif ep._tool_claimed(tool):  # a framework callback (e.g. LangChain's) records this call
-                if judge is not None:
-                    exps = ep._judge_by(ep._take_over(tool, _given(signature, args, kwargs)), judge)
             else:
                 try:
-                    exps = ep._bind_tool(tool, refs, check=judge)
+                    # Does a framework callback (LangChain's, say) record this call?
+                    claimed, claim = ep._claimed(tool, lambda: _given(signature, args, kwargs))
+                    if not claimed:
+                        exps = ep._bind_tool(tool, refs, check=judge)
+                    elif claim is not None and judge is not None:
+                        exps = ep._judge_by(ep._take_over(claim), judge)
                 except Exception as e:  # instrumentation must never break the tool call
                     memory._note_bind_failure(tool, e)
             return (ep, exps, identify(args, kwargs)) if exps else (None, [], None)
@@ -1005,11 +1042,14 @@ class Memory:
 
             try:
                 await memory._in_thread(work)
-            except BaseException:  # cancelled while the thread was binding: whichever ends last releases
-                abandoned.set()
+                return bound[0]
+            except BaseException as e:  # cancelled while the thread was binding, or no thread could be started
+                abandoned.set()  # whichever ends last releases
                 release()
-                raise
-            return bound[0]
+                if not isinstance(e, Exception):
+                    raise
+                memory._note_bind_failure(tool, e)
+                return None, [], None
 
         def identify(args: Any, kwargs: Any) -> Callable[[], Call | None]:
             """The call's arguments as a digest. A list or dict is read before the tool runs, since it may
@@ -1034,10 +1074,12 @@ class Memory:
 
             try:
                 await memory._in_waiting_thread(work)
-            except BaseException:
-                if not started.is_set():  # cancelled while it waited for a thread
+            except BaseException as e:
+                if not started.is_set():  # cancelled while it waited for a thread, or none could be started
                     ep._release_bindings(exps)
-                raise
+                if not isinstance(e, Exception):
+                    raise
+                memory._note_bind_failure(tool, e)
 
         # ``promised``: the work was handed out by a plain function, and starts only now if at all.
         async def settle(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any,
@@ -1144,9 +1186,8 @@ class Memory:
                 return drive(lambda: result, ep, exps, call, promised=True)
             if inspect.isasyncgen(result):
                 return adrive(lambda: result, ep, exps, call, promised=True)
-            if asyncio.isfuture(result) and _runs_here(result):
-                return asyncio.ensure_future(settle(lambda: result, ep, exps, call, promised=True))
-            return result  # some other thing to wait for: hand it on as it is, unrecorded
+            memory._note_unfollowed(tool, result)  # a future: the caller may need this very object
+            return result
 
         call_method = None if inspect.isroutine(fn) else type(fn).__call__  # a callable object's method
 
@@ -1212,6 +1253,8 @@ class Memory:
 
             wrapped = wrapper
         wrapped.__relock_tool__ = tool
+        wrapped.__relock_items__ = refs
+        wrapped.__relock_check__ = check
         wrapped.__wrapped__ = fn
         self._wrappers.add(wrapped)
         return wrapped

@@ -310,20 +310,15 @@ class EmbeddingRetriever:
                      and v[3] > time.monotonic()}
         missing = [i for i in items if i.id not in local]
         refusals = [0]
-        accepted = any(v[3] == math.inf for v in local.values())
         for at in range(0, len(missing), self.batch_size):  # outside the lock: usually a network call
             batch = missing[at:at + self.batch_size]
             done: dict[str, _Vector] = {}
             try:
                 self._embed_items(batch, refusals, done)
             finally:  # what was found out before a failure is kept, so that the next search gets further
-                accepted = accepted or any(v[3] == math.inf for v in done.values())
-                if accepted:
-                    local.update(done)
-                    with self._lock:
-                        self._cache.update(done)
-            if not accepted:  # then it isn't about any one of these texts
-                raise RuntimeError("the embedding model refused the text of every item")
+                local.update(done)
+                with self._lock:
+                    self._cache.update(done)
         with self._lock:
             if prune:
                 self._cache = local
@@ -340,11 +335,12 @@ class EmbeddingRetriever:
             refusals[0] += 1
             if not _about_the_text(e):
                 raise
-            if refusals[0] > 64:  # enough for one search. Not from e: that would read as one bad text
-                raise RuntimeError(f"the embedding model refused too many items ({truncate(str(e), 200)})") from None
             if len(batch) == 1:
                 self._unusable(batch[0], f"{type(e).__name__}: {truncate(str(e), 200)}")
                 done[batch[0].id] = (batch[0].version, array("d"), None, time.monotonic() + _REFUSED_S)
+            if refusals[0] > 64:  # enough for one search. Not from e: that would read as one bad text
+                raise RuntimeError(f"the embedding model refused too many items ({truncate(str(e), 200)})") from None
+            if len(batch) == 1:
                 return
             half = len(batch) // 2
             self._embed_items(batch[:half], refusals, done)
@@ -353,8 +349,14 @@ class EmbeddingRetriever:
         if len(vecs) != len(batch):
             raise ValueError(f"embed returned {len(vecs)} vectors for {len(batch)} items")
         for i, v in zip(batch, vecs):
-            vec = array("d", v)  # a quarter of a list's memory
-            done[i.id] = (i.version, vec, _norm(vec), math.inf)
+            try:
+                vec = array("d", v)  # a quarter of a list's memory
+            except TypeError:
+                vec = array("d")
+            norm = _norm(vec) if vec else None
+            if norm is None:
+                self._unusable(i, "embed returned something else than a list of finite numbers")
+            done[i.id] = (i.version, vec, norm, math.inf if norm is not None else time.monotonic() + _REFUSED_S)
 
     def _unusable(self, item: Item, why: str) -> None:
         level, self._warned = (logging.DEBUG if self._warned else logging.WARNING), True

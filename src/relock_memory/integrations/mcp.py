@@ -29,6 +29,7 @@ import shutil
 import signal as _signal
 import subprocess
 import time
+from collections.abc import Callable
 from typing import Any, Literal
 
 from ..memory import Memory
@@ -106,12 +107,14 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
-def run_verifier(command: str, *, timeout: float | None = 600.0, cwd: str | None = None) -> Signal:
+def run_verifier(command: str, *, timeout: float | None = 600.0, cwd: str | None = None,
+                 clean: Callable[[str], str] | None = None) -> Signal:
     """Run a configured verifier command and turn its exit status into a trusted signal.
 
     The command runs in a shell with no stdin (under the stdio transport the server's stdin
     is the JSON-RPC stream), in its own process group, so a timeout kills everything it
     started. A run that times out or could not start is transient: it is never evidence.
+    ``clean`` removes secrets from the output before it is cut to its end.
     """
     group: dict[str, Any] = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if _WINDOWS
                              else {"start_new_session": True})
@@ -131,7 +134,7 @@ def run_verifier(command: str, *, timeout: float | None = 600.0, cwd: str | None
                         command)
         return _not_evidence(f"verifier timed out after {timeout:g}s")
     output = (stdout or "") + (stderr or "")
-    tail = output[-1500:].strip()
+    tail = (output if clean is None else clean(output[-1_000_000:]))[-1500:].strip()
     if proc.returncode == 0:
         return Signal.verifier(True, f"exit 0\n{tail}"[:1600])
     if _could_not_run(proc.returncode, output):
@@ -271,7 +274,8 @@ def build_server(
         except (RelockError, KeyError) as e:
             return f"error: {_message(e)}"  # don't run a whole suite for an id it can't resolve
         state = workspace_state(verifier_cwd)
-        signal = run_verifier(verifiers[verifier], timeout=verifier_timeout, cwd=verifier_cwd)
+        signal = run_verifier(verifiers[verifier], timeout=verifier_timeout, cwd=verifier_cwd,
+                              **({"clean": memory._redacted} if memory.redact is not None else {}))
         if not signal.passed:  # as the run left it: some checks write reports or caches
             state = workspace_state(verifier_cwd)
         signal = signal.with_(data={**signal.data, "verifier": verifier})
