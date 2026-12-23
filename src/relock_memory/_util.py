@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -191,6 +192,36 @@ def truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 3)] + "..."
+
+
+_ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
+
+Call = tuple[str, bool]
+"""Digest of a tool call's arguments, and whether two different digests mean different calls."""
+
+
+def call_key(args: Any) -> Call | None:
+    """Identify a tool call by its arguments, so that a retry of the same call can be told from a
+    changed one. The arguments themselves are never kept. ``None`` when they can't be read."""
+    try:
+        text = json.dumps(args, sort_keys=True, default=repr)
+    except Exception:  # mixed key types, a cycle, a repr that raises
+        try:
+            text = repr(args)
+        except Exception:
+            return None
+    # An object without a repr of its own shows its address: the same one is the same object, but
+    # another may still be an equal argument built again.
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(), _ADDRESS.search(text) is None
+
+
+def same_call(a: Call | None, b: Call | None) -> bool | None:
+    """Whether two calls had the same arguments, or ``None`` if that can't be known."""
+    if a is None or b is None:
+        return None
+    if a[0] == b[0]:
+        return True
+    return False if a[1] and b[1] else None
 
 
 def short_repr(value: Any, limit: int = 400) -> str:

@@ -10,6 +10,7 @@ judgement can be logged, but it can never rewrite a trusted memory.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
@@ -96,6 +97,9 @@ class Signal:
         if isinstance(error, BaseException):
             cls_ = ErrorClass(error_class) if error_class else classify_exception(error)
             message = f"{type(error).__name__}: {error}"
+            stderr = _stderr(error)
+            if stderr:  # "returned non-zero exit status 1" alone tells a rewriter nothing
+                message = f"{message}\n{stderr[-1000:]}"
             correction = correction or getattr(error, "correction", None)
             # ToolError(detail_trusted=False): the tool says its own text echoes outside content.
             detail_trusted = detail_trusted and getattr(error, "detail_trusted", True) is not False
@@ -289,32 +293,92 @@ _PROGRAMMATIC_NAME_HINTS = (
     "validation", "invalid", "badrequest", "notfound", "schema", "unprocessable", "typeerror",
     "valueerror", "keyerror", "parse", "decode", "missing", "unsupported", "forbidden",
     "unauthorized", "permission", "conflict",
+    # The DB-API's names. OperationalError covers both a locked database and a missing column,
+    # so it is judged by its SQLSTATE or its message instead.
+    "programmingerror", "dataerror", "integrityerror", "notsupportederror",
 )
 
+# SQLSTATE classes (the first two characters): https://www.postgresql.org/docs/current/errcodes-appendix.html
+_SQLSTATE_TRANSIENT = frozenset({"08", "40", "53", "57", "58", "XX"})  # connection, rollback, resources, operator, system
+_SQLSTATE_TRANSIENT_CODES = frozenset({"55P03", "55006",  # lock not available, object in use
+                                       "25P02"})  # the transaction had already failed: an earlier error's echo
+_SQLSTATE_PROGRAMMATIC = frozenset({"0A", "21", "22", "23", "26", "28", "3D", "3F", "42", "44", "P0"})
 
-# Error *messages* (from the HTTP API, ``tool_result(error="...")``) carry no type, so only clear
-# transient wording is recognised; everything else stays unknown (half weight).
+# Error *messages* (from the HTTP API, ``tool_result(error="...")``, or an exception of a type
+# that says nothing) are judged only by clear wording; everything else stays unknown (half weight).
 _TRANSIENT_MESSAGE = re.compile(
-    r"\btime[ds]?[ -]?out\b|\btimed out\b|\brate[ -]?limit|\btoo many requests\b|\bthrottl"
-    r"|\b(?:temporarily|service) unavailable\b|\bconnection (?:reset|refused|aborted|closed)\b"
-    r"|\b(?:http|status)(?: code)?[ :=]*(?:408|425|429|5\d\d)\b",
+    r"\btimed[ -]?out\b|\btime[ -]?outs?\b(?! (?:must|should|argument|parameter|value|option)\b)"
+    r"|\brate[ -]?limit|\btoo many (?:requests|connections)\b|\bthrottl|\boverloaded\b"
+    r"|\b(?:temporarily|service) unavailable\b|\btry again later\b|\bbad gateway\b|\binternal server error\b"
+    r"|\bconnection (?:was )?(?:reset|refused|aborted|closed|lost|terminated|timed)\b|\blost connection\b"
+    r"|\bclosed the connection\b|\bhas gone away\b|\bname resolution\b|\bnetwork is unreachable\b"
+    r"|\bdatabase (?:table )?is locked\b|\bdeadlock (?:detected|found)\b|\bcould not serialize access\b"
+    r"|\b(?:http|status|error code)(?: code)?[ :=]*(?:408|425|429|5\d\d)\b",
+    re.IGNORECASE)
+_PROGRAMMATIC_MESSAGE = re.compile(
+    r"\b(?:http|status|error code)(?: code)?[ :=]*4\d\d\b"  # transient ones were matched before
+    r"|\bsyntax error\b|\berror in your sql syntax\b|\bno such (?:table|column|function|option|command)\b"
+    r"|\bhas no column named\b|\bambiguous column\b|\bunrecognized (?:token|arguments?|option)\b"
+    r"|\bunknown (?:column|table|option|argument|parameter|field)\b"
+    r"|\b(?:column|relation|table|function|schema|field|operator)\b[^\n]{0,120}\bdoes(?: not|n't) exist\b"
+    r"|\bvalidation errors?\b|\bunexpected keyword argument\b|\bmissing \d* ?required\b"
+    r"|^(?:[\w.]+\.)?(?:Value|Type|Key|Attribute|Validation|Syntax|Reference)Error\b",
     re.IGNORECASE)
 
 
 def classify_message(message: str) -> ErrorClass:
-    """Classify a failure known only by its message: transient wording, else unknown."""
-    return ErrorClass.TRANSIENT if _TRANSIENT_MESSAGE.search(message) else ErrorClass.UNKNOWN
+    """Classify a failure known only by its message: clear transient wording first, then a clear
+    contract violation (an HTTP 4xx, a SQL error, a validation error), else unknown."""
+    if _TRANSIENT_MESSAGE.search(message):
+        return ErrorClass.TRANSIENT
+    return ErrorClass.PROGRAMMATIC if _PROGRAMMATIC_MESSAGE.search(message) else ErrorClass.UNKNOWN
+
+
+def _stderr(exc: BaseException) -> str:
+    """What a failed command printed (``subprocess.CalledProcessError`` and look-alikes)."""
+    text = getattr(exc, "stderr", None)
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    return text.strip() if isinstance(text, str) else ""
+
+
+def _sqlstate(exc: BaseException) -> str | None:
+    """The SQLSTATE of a database error: psycopg, asyncpg and mysql-connector (``sqlstate``), psycopg2
+    (``pgcode``)."""
+    for attr in ("sqlstate", "pgcode"):
+        v = getattr(exc, attr, None)
+        if isinstance(v, str) and len(v) == 5:
+            return v.upper()
+    return None
+
+
+def _causes(exc: BaseException) -> Iterator[BaseException]:
+    """What an exception was raised from: SQLAlchemy's ``orig``, then ``raise ... from ...``.
+
+    ``__context__`` is left out on purpose. It holds whatever was being handled at the time, such as
+    the timeout of a first attempt before a second one was refused."""
+    seen = {id(exc)}
+    cause: BaseException | None = exc
+    while cause is not None and len(seen) < 8:
+        orig = getattr(cause, "orig", None)
+        cause = orig if isinstance(orig, BaseException) else cause.__cause__
+        if cause is None or id(cause) in seen:
+            return
+        seen.add(id(cause))
+        yield cause
 
 
 _CONTROL_FLOW = ("GraphBubbleUp",)  # LangGraph's interrupt() and Command(goto=...) unwind through tools
 
 
-def is_control_flow(exc: BaseException) -> bool:
+def is_control_flow(exc: BaseException | None) -> bool:
     """An exception that unwinds the agent rather than reporting a tool failure.
 
     ``KeyboardInterrupt``, ``SystemExit``, ``asyncio.CancelledError`` and LangGraph's interrupts
     say nothing about whether the procedure was right, so they are never recorded.
     """
+    if exc is None:
+        return False
     if not isinstance(exc, Exception):
         return True
     return any(c.__name__ in _CONTROL_FLOW for c in type(exc).__mro__)
@@ -335,11 +399,27 @@ def _status_code(exc: BaseException) -> int | None:
 
 
 def classify_exception(exc: BaseException) -> ErrorClass:
-    """Map an exception to an :class:`ErrorClass` using types, status codes and names.
+    """Map an exception to an :class:`ErrorClass` using types, status codes, names and wording.
 
-    Precedence: an explicit ``relock_error_class`` attribute, then HTTP-style
-    status codes, then built-in exception types, then name heuristics.
+    Precedence: an explicit ``relock_error_class`` attribute, HTTP-style status codes, SQLSTATE
+    codes, a transient cause (``raise ToolFailed(...) from TimeoutError``), built-in exception
+    types, name heuristics, any other cause, then the wording of the message.
     """
+    stated = _stated_class(exc)
+    if stated is not None:
+        return stated
+    causes = [_stated_class(c) or _class_by_type(c) or classify_message(str(c)) for c in _causes(exc)]
+    if ErrorClass.TRANSIENT in causes:  # a timeout stays a timeout, whatever it was wrapped in
+        return ErrorClass.TRANSIENT
+    by_type = _class_by_type(exc)
+    if by_type is not None:
+        return by_type
+    known = next((c for c in causes if c is not ErrorClass.UNKNOWN), None)
+    return known or classify_message(f"{exc}\n{_stderr(exc)}")
+
+
+def _stated_class(exc: BaseException) -> ErrorClass | None:
+    """The class the exception itself states: by attribute, HTTP status or SQLSTATE."""
     explicit = getattr(exc, "relock_error_class", None)
     if explicit is not None:
         return ErrorClass(explicit)
@@ -350,11 +430,22 @@ def classify_exception(exc: BaseException) -> ErrorClass:
     if status in _PROGRAMMATIC_STATUS:
         return ErrorClass.PROGRAMMATIC
 
+    state = _sqlstate(exc)
+    if state is not None:
+        if state in _SQLSTATE_TRANSIENT_CODES or state[:2] in _SQLSTATE_TRANSIENT:
+            return ErrorClass.TRANSIENT
+        if state[:2] in _SQLSTATE_PROGRAMMATIC:
+            return ErrorClass.PROGRAMMATIC
+    return None
+
+
+def _class_by_type(exc: BaseException) -> ErrorClass | None:
     if isinstance(exc, (TimeoutError, ConnectionError, InterruptedError)):
         return ErrorClass.TRANSIENT
     if isinstance(exc, AssertionError):
         return ErrorClass.SEMANTIC
-    if isinstance(exc, (ValueError, TypeError, LookupError, AttributeError, NotImplementedError)):
+    if isinstance(exc, (ValueError, TypeError, LookupError, AttributeError, NotImplementedError,
+                        FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, PermissionError)):
         return ErrorClass.PROGRAMMATIC
 
     names = "".join(c.__name__.lower() for c in type(exc).__mro__)
@@ -364,4 +455,4 @@ def classify_exception(exc: BaseException) -> ErrorClass:
         return ErrorClass.PROGRAMMATIC
     if isinstance(exc, OSError):
         return ErrorClass.TRANSIENT
-    return ErrorClass.UNKNOWN
+    return None

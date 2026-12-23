@@ -208,6 +208,8 @@ class SQLStore:
     placeholder = "?"
     for_update = ""
     """Suffix that locks selected rows until commit (SQLite write transactions are exclusive already)."""
+    skip_locked = ""
+    """Suffix that locks selected rows, leaving out any that another transaction holds."""
     types: dict[str, str] = {"bool": "INTEGER", "false": "0", "ts": "TEXT", "json": "TEXT", "real": "REAL"}
     driver_errors: tuple[type[BaseException], ...] = ()
     """The driver's exceptions; they are re-raised as :class:`StoreError` (cause chained)."""
@@ -596,15 +598,24 @@ class SQLStore:
             return [self._item_from(r) for r in self._rows(cur)]
 
     def commit_version(self, new: Item, *, expected_current: int, stale_reason: str,
-                       event: dict[str, Any] | None = None, review_id: str | None = None) -> Item:
+                       event: dict[str, Any] | None = None, review_id: str | None = None,
+                       explained: Sequence[str] = ()) -> Item:
         """Atomically supersede ``expected_current`` with ``new`` (compare-and-swap).
 
         Pending errors against the superseded version are marked ``stale`` unless
         they were consumed as evidence for this rewrite. Evidence reserved for a
-        review can only be consumed by that exact approval.
+        review can only be consumed by that exact approval. ``explained`` names other items'
+        expectations about the same tool calls: their pending errors are cancelled, since this
+        rewrite accounts for the failure.
         """
         with self._tx() as cur:
             self._commit_version(cur, new, expected_current, stale_reason, review_id)
+            why = f"explained by the rewrite of {new.ref} to v{new.version}"
+            for chunk in _chunks(explained, 500):
+                # Rows a concurrent rewrite of that item holds are skipped: waiting could deadlock.
+                self._exec(cur, "UPDATE relock_errors SET status = 'cancelled', reason = ? WHERE id IN (SELECT id "
+                                f"FROM relock_errors WHERE expectation_id IN ({', '.join('?' * len(chunk))}) "
+                                f"AND status = 'pending' AND resolved_ref IS NULL{self.skip_locked})", (why, *chunk))
             self._bump(cur, new.id)
             if event is not None:
                 self._insert_event(cur, event)
@@ -761,8 +772,13 @@ class SQLStore:
 
     def resolve_expectation(self, expectation_id: str, *, matched: bool, outcome: dict[str, Any],
                             signal: dict[str, Any], event: dict[str, Any] | None = None,
-                            error: dict[str, Any] | None = None, cancel: Sequence[str] = ()) -> None:
-        """Commit the observation, evidence, counters and audit entry as one unit."""
+                            error: dict[str, Any] | None = None, cancel: Sequence[str] = (),
+                            restore: Sequence[str] = ()) -> None:
+        """Commit the observation, evidence, counters and audit entry as one unit.
+
+        ``cancel`` names pending errors that a confirmation damps. ``restore`` names errors an earlier
+        confirmation cancelled that count again, unless their version was superseded since.
+        """
         with self._tx() as cur:
             self._exec(cur, "UPDATE relock_expectations SET status = ?, matched = ?, outcome = ?, signal = ?, "
                             "resolved_at = ? WHERE id = ? AND status = 'open'",
@@ -774,6 +790,13 @@ class SQLStore:
                 self._add_error(cur, error)
                 if error["status"] == "pending":
                     self._bump_confidence(cur, error["item_id"], error["version"], 0.0, 1.0, 0, 1)
+                for chunk in _chunks(restore, 500):
+                    self._exec(cur, "UPDATE relock_errors SET status = 'pending', resolved_ref = NULL, reason = ? "
+                                    f"WHERE id IN ({', '.join('?' * len(chunk))}) AND status = 'cancelled' "
+                                    "AND EXISTS (SELECT 1 FROM relock_items i WHERE i.id = relock_errors.item_id "
+                                    "AND i.current_version = relock_errors.version)",
+                               ("counted again: the tool failed later in the task whose success had cancelled it",
+                                *chunk))
             if event is not None:
                 if event["type"] == "confirm":
                     # Lock items before counters, in the same order as a version commit.
@@ -860,6 +883,20 @@ class SQLStore:
                             "AND status = 'pending' AND resolved_ref IS NOT NULL LIMIT 1", (item_id, version))
             row = cur.fetchone()
             return row[0] if row else None
+
+    def failing(self) -> list[dict[str, Any]]:
+        """Pending evidence per item, against the versions in use: ``item_id``, ``version``, ``errors``,
+        ``weight``, ``first_at`` and ``last_at``."""
+        with self._tx(write=False, long=True) as cur:
+            self._exec(cur, "SELECT r.item_id, r.version, COUNT(*) AS errors, SUM(r.weight) AS weight, "
+                            "MIN(r.created_at) AS first_at, MAX(r.created_at) AS last_at FROM relock_errors r "
+                            "JOIN relock_items i ON i.id = r.item_id AND i.current_version = r.version "
+                            "WHERE r.status = 'pending' AND i.archived = ? GROUP BY r.item_id, r.version", (False,))
+            rows = self._rows(cur)
+        for r in rows:
+            r["errors"], r["weight"] = int(r["errors"]), float(r["weight"])
+            r["first_at"], r["last_at"] = ts(r["first_at"]), ts(r["last_at"])
+        return rows
 
     def errors_by_ids(self, ids: Sequence[str]) -> list[dict[str, Any]]:
         if not ids:

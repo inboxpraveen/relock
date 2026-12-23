@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -157,9 +157,14 @@ class Hit:
 class Recall(Sequence[Hit]):
     """The result of :meth:`Episode.recall`: ranked hits that are now *labile* (editable)."""
 
-    def __init__(self, query: str, hits: list[Hit]) -> None:
+    def __init__(self, query: str, hits: list[Hit], *, header: str = "Relevant procedures from memory",
+                 on_render: Callable[[list[str], list[str]], None] | None = None) -> None:
         self.query = query
         self.hits = hits
+        self.header = header
+        self.last_rendered = 0
+        """How many hits, from the first, the last :meth:`render` included."""
+        self._on_render = on_render  # tells the episode which items a budget kept from the model
 
     def __getitem__(self, i):  # type: ignore[override]
         return self.hits[i]
@@ -178,13 +183,15 @@ class Recall(Sequence[Hit]):
     def ids(self) -> list[str]:
         return [h.item.id for h in self.hits]
 
-    def render(self, *, header: str = "Relevant procedures from memory", show_ids: bool = True,
+    def render(self, *, header: str | None = None, show_ids: bool = True,
                budget_tokens: int | None = None) -> str:
-        """Render hits as a prompt block. ``budget_tokens`` truncates whole items from the tail."""
+        """Render hits as a prompt block. ``budget_tokens`` drops whole items from the tail; tool
+        outcomes are then not attributed to the dropped ones, which the model never saw."""
         from ._util import approx_tokens
 
         if not self.hits:
             return ""
+        header = self.header if header is None else header
         blocks: list[str] = []
         used = approx_tokens(header)
         for h in self.hits:
@@ -194,6 +201,9 @@ class Recall(Sequence[Hit]):
                 break
             blocks.append(block)
             used += cost
+        self.last_rendered = len(blocks)
+        if self._on_render is not None:
+            self._on_render(self.ids[:len(blocks)], self.ids[len(blocks):])
         return f"## {header}\n" + "\n\n".join(blocks)
 
     def __repr__(self) -> str:

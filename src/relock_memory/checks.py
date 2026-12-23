@@ -44,6 +44,58 @@ def succeeds() -> Check:
     return Check(fn, "succeeds()")
 
 
+_ERROR_TEXT = re.compile(r"\s*(?:error|exception|failed|failure)\b\s*[:(-]|\s*traceback \(most recent call last\)",
+                         re.IGNORECASE)
+_ERROR_STATUS = frozenset({"error", "failed", "failure"})
+
+
+def returned_error(result: Any) -> tuple[str, bool] | None:
+    """The error a tool *returned* instead of raising, if its result looks like one.
+
+    The second value says whether the result states it outright (MCP's ``isError``), or only has
+    the shape of one: ``{"error": "..."}``, ``{"ok": false}``, ``"Error: ..."``. A record *about* a
+    failure, such as a job's status, has that shape too.
+    """
+    if result is None or isinstance(result, (bool, int, float, bytes, list, tuple, set)):
+        return None
+    if isinstance(result, str):
+        return (short_repr(result, 400), False) if _ERROR_TEXT.match(result) else None
+    is_dict = isinstance(result, dict)
+    try:
+        flags = [result.get(k) if is_dict else getattr(result, k, None) for k in ("isError", "is_error")]
+    except Exception:  # an object whose attributes can't be read
+        return None
+    if any(f is True for f in flags):
+        content = result.get("content", result) if is_dict else getattr(result, "content", result)
+        return short_repr(content, 400), True
+    if not is_dict:
+        return None
+    for key in ("error", "errors"):
+        if result.get(key):
+            return short_repr(result[key], 400), False
+    status = result.get("status")
+    if (result.get("ok") is False or result.get("success") is False
+            or (isinstance(status, str) and status.lower() in _ERROR_STATUS)):
+        return short_repr(result.get("message") or result, 400), False
+    return None
+
+
+def no_error() -> Check:
+    """The call neither raises nor returns an error: for tools that report failures as a value.
+
+    Recognises ``{"error": ...}``, ``{"ok": false}``, ``{"status": "error"}``, ``"Error: ..."`` and MCP
+    results with ``isError``. Use it as ``@mem.wrap(check=checks.no_error())``.
+    """
+
+    def fn(result: Any, error: BaseException | None) -> tuple[bool, str]:
+        if error is not None:
+            return False, _err_reason(error)
+        found = returned_error(result)
+        return (True, "completed without error") if found is None else (False, f"returned an error: {found[0]}")
+
+    return Check(fn, "no_error()")
+
+
 def fails() -> Check:
     """The call is expected to raise (useful for negative procedures)."""
 

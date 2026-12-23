@@ -9,8 +9,10 @@ size class: one item, explicit clause ids, strict JSON, one worked example.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -49,6 +51,9 @@ class RewriteRequest:
     task: str = ""
     max_ops: int = 4
     max_clause_chars: int = 600
+    others: tuple[Item, ...] = ()
+    """Other items the same failed calls were attributed to (they list the same tool), when none of
+    the failures points at ``item`` alone. The fault may be theirs."""
 
 
 @dataclass(frozen=True)
@@ -78,7 +83,8 @@ class HintRewriter:
     similar to the correction), and adds a new clause when nothing is similar.
     If a clause *outside* the cited set resembles the correction more than the
     cited one, the citation is treated as suspect and the correction is added
-    rather than overwriting an unrelated clause.
+    rather than overwriting an unrelated clause. When the failed calls were
+    attributed to other items too, only the item the correction fits best is edited.
     It needs no model, which makes it the default for tests, CI and the
     offline benchmark, and the fallback when an LLM rewriter fails.
     """
@@ -110,6 +116,8 @@ class HintRewriter:
             return Proposal([Op("add", text=chosen)], "no editable clause; adding correction", self.name)
         words = set(tokenize(chosen))
         similar = {c.id: _overlap(set(tokenize(c.text)), words) for c in clauses}
+        if request.others and self._fits_another(request, chosen, words, max(similar.values())):
+            return None
         target = max(pool, key=lambda c: similar[c.id])  # the first of equals
         sim = similar[target.id]
         best_overall = max(similar.values())
@@ -121,6 +129,25 @@ class HintRewriter:
             return Proposal([Op("replace", id=target.id, text=chosen)],
                             f"replace {target.id} with trusted correction", self.name)
         return Proposal([Op("add", text=chosen)], "no similar clause; adding correction", self.name)
+
+    def _fits_another(self, request: RewriteRequest, chosen: str, words: set[str], here: float) -> bool:
+        """Whether the correction belongs to another item the same calls were attributed to."""
+        stated = False
+        best = 0.0
+        for other in request.others:
+            for c in other.clauses:
+                if _norm(c.text) == _norm(chosen):
+                    stated = True  # already corrected there; a similar stale clause here still needs it
+                else:
+                    best = max(best, _overlap(set(tokenize(c.text)), words))
+        if here >= self.min_overlap:
+            return best > here + 1e-9
+        if stated or best >= self.min_overlap:
+            return True
+        # No clause anywhere is similar, so the correction becomes a new clause of one item only.
+        fit = _overlap(set(tokenize(request.item.search_text())), words)
+        fits = [(_overlap(set(tokenize(o.search_text())), words), o.id) for o in request.others]
+        return any(f > fit + 1e-9 or (abs(f - fit) <= 1e-9 and oid < request.item.id) for f, oid in fits)
 
 
 REWRITE_PROMPT = """You maintain the procedural memory of a software agent.
@@ -171,6 +198,11 @@ def build_prompt(request: RewriteRequest) -> str:
         parts.append(f"   TRUSTED CORRECTION: {truncate(e.correction, 300) if e.correction else 'none'}")
         ev_lines.append("\n".join(parts))
     task = f"TASK CONTEXT: {truncate(request.task, 300)}\n" if request.task else ""
+    if request.others:
+        listed = "\n".join(f'- "{o.title}": {truncate(" ".join(c.text for c in o.clauses), 300)}'
+                           for o in request.others[:3])
+        task += ("The same tool also serves these other items, and the fault may be theirs:\n" + listed
+                 + "\nIf nothing in the item above caused the failure, return {\"ops\": []} and leave it as it is.\n")
     n = len(request.evidence)
     return REWRITE_PROMPT.format(
         editable=editable, max_ops=request.max_ops, title=item.title, version=item.version,
@@ -190,6 +222,10 @@ class LLMRewriter:
     Invalid JSON or an illegal delta is fed back to the model for another
     attempt; after ``max_attempts`` the ``fallback`` rewriter is used
     (:class:`HintRewriter` by default; pass ``fallback=None`` for none).
+
+    ``timeout`` bounds the whole proposal in seconds, all attempts and the client's own retries
+    included, since a tool call is waiting for it. A call still running then is abandoned: it goes on
+    in its own thread and its answer is dropped. ``None`` waits for as long as ``llm`` does.
     """
 
     def __init__(
@@ -199,6 +235,7 @@ class LLMRewriter:
         max_attempts: int = 3,
         fallback: Rewriter | None = _DEFAULT_FALLBACK,
         name: str | None = None,
+        timeout: float | None = 120.0,
     ) -> None:
         if not callable(llm):
             raise TypeError(f"LLMRewriter needs a callable llm(prompt) -> str, not {type(llm).__name__}")
@@ -206,6 +243,9 @@ class LLMRewriter:
                 getattr(fallback, "propose", None)):
             raise TypeError(f"fallback must be a rewriter with propose(request), not {type(fallback).__name__}")
         self.llm = llm
+        if timeout is not None and not timeout > 0:
+            raise ValueError("timeout must be a positive number of seconds, or None")
+        self.timeout = timeout
         self.max_attempts = max(1, int(max_attempts))
         self.fallback: Rewriter | None = HintRewriter() if fallback is _DEFAULT_FALLBACK else fallback
         self.name = name or f"llm:{getattr(llm, 'model', getattr(llm, '__name__', 'callable'))}"
@@ -221,15 +261,42 @@ class LLMRewriter:
     def last_error(self, value: str | None) -> None:
         self._local.error = value
 
+    def _ask(self, prompt: str, deadline: float | None) -> Any:
+        """Call the model, for no longer than is left of ``timeout``."""
+        if deadline is None:
+            return self.llm(prompt)
+        done = threading.Event()
+        box: dict[str, Any] = {}
+
+        def call() -> None:
+            try:
+                box["reply"] = self.llm(prompt)
+            except BaseException as e:
+                box["error"] = e
+            finally:
+                done.set()
+
+        left = deadline - time.monotonic()
+        if left > 0:
+            # Tracing and similar context follows the call into its thread.
+            threading.Thread(target=contextvars.copy_context().run, args=(call,), name="relock-llm",
+                             daemon=True).start()
+        if left <= 0 or not done.wait(left):
+            raise TimeoutError(f"no answer within {self.timeout:g}s")
+        if "error" in box:
+            raise box["error"]
+        return box["reply"]
+
     def propose(self, request: RewriteRequest) -> Proposal | None:
         self.last_error = None
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
         prompt = build_prompt(request)
         editable = set(request.editable) if request.editable is not None else None
         feedback = ""
         raw = ""
         for _ in range(self.max_attempts):
             try:
-                raw = self.llm(prompt + feedback)
+                raw = self._ask(prompt + feedback, deadline)
             except ReplyCutOff as e:  # the endpoint works, but another attempt would end the same way
                 self.last_error = str(e)
                 log.warning("relock rewriter %s: no edit for item %s v%d: %s", self.name, request.item.ref,
