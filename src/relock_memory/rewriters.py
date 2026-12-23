@@ -20,7 +20,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from ._util import truncate
 from ._words import tokenize
-from .delta import DeltaError, Op, _norm, parse_ops, validate
+from .delta import DeltaError, Op, _clause_ref, _norm, parse_ops, validate
 from .llm import ReplyCutOff, extract_json
 from .types import Item
 
@@ -182,7 +182,97 @@ Reply with one JSON object only, using ops of the form
 {{"op": "replace", "id": "<clause id>", "text": "..."}}, {{"op": "add", "text": "...", "after": "<clause id or null>"}}, {{"op": "remove", "id": "<clause id>"}}."""
 
 
+# Without a stated correction the first question is whether the rule is at fault at all. Asked with the
+# prompt above, models "repaired" most rules that were right (docs/results/unstated).
+BLAME_PROMPT = """You maintain the procedures of a software agent.
+An agent used the procedure below, and a tool or a check rejected some of its work. Nobody has said what would have been right.
+Find out what is to blame. Change the procedure only if it is.
+
+cause "clause": one clause tells the agent to do the very thing that is rejected. Every agent that follows it to the letter fails this way, whatever it is working on.
+cause "missing": every clause is right, and every error below asks for the same one thing, which is needed every time and no clause mentions, such as a new required field.
+cause "call": the procedure is right and these calls went wrong for their own reasons: an unknown or mistyped id or name, an empty, impossible or oversized value, a file that isn't there, a duplicate, a limit of that one object, a test that fails. Following the same procedure with more care would have worked. Errors that have nothing to do with each other are always "call". Advice to be careful, such as "make sure the title is not empty" or "check that the id exists", does not belong in a procedure.
+
+Most failures are "call". If you are not sure, answer "call".
+
+Example 1
+PROCEDURE "Fetch invoices"
+[c1] Authenticate with the billing API key.
+[c2] Call list_invoices with month as a name, e.g. "March".
+ERRORS
+1. ValidationError: month must be an integer 1-12, got 'March'
+2. ValidationError: month must be an integer 1-12, got 'June'
+Reply: {{"why": "c2 says to pass a month name, and the tool only takes numbers.", "cause": "clause", "clause": "c2", "ops": [{{"op": "replace", "id": "c2", "text": "Call list_invoices with month as an integer 1-12, e.g. 3 for March."}}]}}
+
+Example 2
+PROCEDURE "Fetch invoices"
+[c1] Authenticate with the billing API key.
+[c2] Call list_invoices with month as an integer 1-12, e.g. 3 for March.
+ERRORS
+1. ValidationError: month must be an integer 1-12, got 15
+2. NotFound: no customer 'acme-crop'
+Reply: {{"why": "c2 already says 1-12, and the customer name was mistyped. Nothing in the procedure led to this.", "cause": "call", "clause": null, "ops": []}}
+
+Now the real one.
+{task}PROCEDURE "{title}"
+{clauses}
+ERRORS
+{errors}
+
+Reply with one JSON object only: first "why" in one sentence, then "cause", "clause" and "ops". An op is {{"op": "replace", "id": "<clause id>", "text": "..."}} or, only for "missing", {{"op": "add", "text": "..."}}. Say what is right, not only what is wrong. Write a clause as one short imperative sentence.{scope}"""
+
+
+def corrected(request: RewriteRequest) -> bool:
+    """Whether any of the evidence says what would have been right."""
+    return any(e.correction for e in request.evidence)
+
+
+def _blame_prompt(request: RewriteRequest) -> str:
+    errors = []
+    for i, e in enumerate(request.evidence, 1):
+        line = truncate(e.observed, 400)
+        if e.message and e.message not in e.observed:
+            line += f" ({truncate(e.message, 400)})"
+        if e.tool and e.expectation == f"{e.tool} succeeds":
+            line = f"{e.tool}: {line}"
+        elif e.expectation:
+            line += f"\n   expected instead: {truncate(e.expectation, 300)}"
+        errors.append(f"{i}. {line}")
+    return BLAME_PROMPT.format(
+        title=request.item.title, clauses="\n".join(f"[{c.id}] {c.text}" for c in request.item.clauses),
+        task=_task_lines(request), errors="\n".join(errors),
+        scope=f" Only {', '.join(sorted(request.editable))} may be replaced." if request.editable else "")
+
+
+def _blamed(reply: dict[str, Any], ops: list[Op]) -> list[Op]:
+    """The one edit that fits the cause the model named. A reply that names none is taken as it is."""
+    cause = reply.get("cause")
+    if cause is None:
+        return ops
+    if cause == "clause":
+        fits = [o for o in ops if o.op == "replace" and o.id == _clause_ref(reply.get("clause"))]
+    elif cause == "missing":
+        fits = [o for o in ops if o.op == "add"]
+    else:
+        return []
+    if ops and not fits:
+        raise DeltaError(f"cause is {cause!r}, but no op fits it: \"clause\" needs a replace of that clause, "
+                         "\"missing\" needs an add")
+    return fits[:1]
+
+
+def _task_lines(request: RewriteRequest) -> str:
+    task = f"TASK CONTEXT: {truncate(request.task, 300)}\n" if request.task else ""
+    if request.others:
+        listed = "\n".join(f'- "{o.title}": {truncate(" ".join(c.text for c in o.clauses), 300)}'
+                           for o in request.others[:3])
+        task += ("The same tool also serves these other items, and the fault may be theirs:\n" + listed
+                 + "\nIf nothing in the item above caused the failure, return {\"ops\": []} and leave it as it is.\n")
+    return task
+
+
 def build_prompt(request: RewriteRequest) -> str:
+    if not corrected(request):
+        return _blame_prompt(request)
     item = request.item
     clauses = "\n".join(f"[{c.id}] {c.text}" for c in item.clauses)
     editable = ", ".join(sorted(request.editable)) if request.editable else "any clause"
@@ -198,16 +288,10 @@ def build_prompt(request: RewriteRequest) -> str:
             parts.append(f"   ERROR ({e.source}/{e.error_class}): {truncate(e.message, 400)}")
         parts.append(f"   TRUSTED CORRECTION: {truncate(e.correction, 300) if e.correction else 'none'}")
         ev_lines.append("\n".join(parts))
-    task = f"TASK CONTEXT: {truncate(request.task, 300)}\n" if request.task else ""
-    if request.others:
-        listed = "\n".join(f'- "{o.title}": {truncate(" ".join(c.text for c in o.clauses), 300)}'
-                           for o in request.others[:3])
-        task += ("The same tool also serves these other items, and the fault may be theirs:\n" + listed
-                 + "\nIf nothing in the item above caused the failure, return {\"ops\": []} and leave it as it is.\n")
     n = len(request.evidence)
     return REWRITE_PROMPT.format(
         editable=editable, max_ops=request.max_ops, title=item.title, version=item.version,
-        clauses=clauses, task=task, n=n, plural="" if n == 1 else "s", evidence="\n".join(ev_lines),
+        clauses=clauses, task=_task_lines(request), n=n, plural="" if n == 1 else "s", evidence="\n".join(ev_lines),
     )
 
 
@@ -262,6 +346,12 @@ class LLMRewriter:
     def last_error(self, value: str | None) -> None:
         self._local.error = value
 
+    @property
+    def last_reason(self) -> str | None:
+        """Why the model left the item as it is, in its own words, if this thread's last
+        :meth:`propose` ended that way."""
+        return getattr(self._local, "reason", None)
+
     def _ask(self, prompt: str, deadline: float | None) -> Any:
         """Call the model, for no longer than is left of ``timeout``."""
         if deadline is None:
@@ -289,7 +379,7 @@ class LLMRewriter:
         return box["reply"]
 
     def propose(self, request: RewriteRequest) -> Proposal | None:
-        self.last_error = None
+        self.last_error = self._local.reason = None
         deadline = None if self.timeout is None else time.monotonic() + self.timeout
         prompt = build_prompt(request)
         editable = set(request.editable) if request.editable is not None else None
@@ -314,13 +404,16 @@ class LLMRewriter:
                 data: Any = extract_json(raw, prefer_key="ops")
                 if isinstance(data, list):
                     data = {"ops": data}
-                if not isinstance(data, dict) or "ops" not in data:
+                if not isinstance(data, dict) or not ("ops" in data or data.get("cause") == "call"):
                     raise DeltaError("reply must be a JSON object with an 'ops' list")
-                found = data["ops"]
+                found = data.get("ops")
                 ops = parse_ops([found] if isinstance(found, dict) else (found or []))
-                rationale = str(data.get("rationale") or "")
+                if not corrected(request):
+                    ops = _blamed(data, ops)
+                rationale = str(data.get("rationale") or data.get("why") or "")
                 if not ops:
                     self.last_error = None  # an earlier invalid attempt is not why
+                    self._local.reason = truncate(rationale, 400) or None
                     return None
                 validate(request.item.clauses, ops, editable=editable,
                          max_ops=request.max_ops, max_clause_chars=request.max_clause_chars)

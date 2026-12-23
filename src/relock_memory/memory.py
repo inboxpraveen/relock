@@ -703,7 +703,8 @@ class Memory:
                       alpha=a, beta=b, confirmations=0, failures=0, parent_version=current.version,
                       change_kind="reconsolidate", delta=data["delta"], reason=data["rationale"] or None,
                       episode_id=episode_id, evidence=tuple(data["evidence"]), author=data["author"], created_at=now())
-        audit = {k: data[k] for k in ("delta", "changes", "evidence", "author", "rationale", "explained") if k in data}
+        audit = {k: data[k] for k in ("delta", "changes", "evidence", "author", "rationale", "explained",
+                                      "others") if k in data}
         if review_id:
             audit.update(review_id=review_id, actor=actor, review_reason=reason)
         event = self.store.make_event("rewrite", episode_id=episode_id, item_id=current.id, version=new.version,
@@ -797,16 +798,23 @@ class Memory:
             if last is None:  # rewritten since the first query
                 continue
             required = self.policy.required_evidence(item.confirmations)
-            state = ("review" if item.id in reviews else
-                     "stuck" if row["weight"] + 1e-9 >= required else "watching")
+            decline = self.store.last_decline(item.id, item.version, since=row["first_at"])
+            judged = decline["data"].get("judged") if decline else None
+            # A model that found the rule right is believed, until failures go on well past its answer.
+            enough = row["weight"] + 1e-9 >= required * (2 if judged else 1)
+            state = "review" if item.id in reviews else "stuck" if enough else "watching"
             step = {"review": f"relock approve {reviews.get(item.id)} (or reject it)",
                     "stuck": f"relock edit {item.ref}, let a model write fixes (LLMRewriter), or have the tool say "
                              "what is right with ToolError(correction=...)",
                     "watching": "nothing yet: it is rewritten once the evidence suffices"}[state]
+            if judged and state != "review":
+                step = (f"relock edit {item.ref} if the model is wrong and the rule is out of date" if enough else
+                        "nothing yet: a model looked and found the calls at fault, not the rule")
             found.append({"item": item.ref, "item_id": item.id, "title": item.title, "version": item.version,
                           "state": state, "failures": row["errors"], "evidence": round(row["weight"], 4),
                           "required": round(required, 4), "since": row["first_at"], "last_at": row["last_at"],
-                          "tool": last["diff"].get("tool"), "last_error": last["diff"].get("observed"), "next": step})
+                          "tool": last["diff"].get("tool"), "last_error": last["diff"].get("observed"),
+                          "judged": judged, "next": step})
         order = {"stuck": 0, "review": 1, "watching": 2}
         return sorted(found, key=lambda f: (order[f["state"]], -f["evidence"], f["item"]))
 

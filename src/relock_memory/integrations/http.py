@@ -897,6 +897,8 @@ def openapi() -> dict[str, Any]:
                         "failures": {"type": "integer"}, "evidence": {"type": "number"},
                         "required": {"type": "number"}, "since": S, "last_at": S,
                         "tool": {"type": ["string", "null"]}, "last_error": {"type": ["string", "null"]},
+                        "judged": {"type": ["string", "null"], "description":
+                                   "Why the model left the rule as it is, if it was asked."},
                         "next": {**S, "description": "What to do about it."}}}}}})}},
             "/v1/episodes": {"post": {"summary": "Open an episode (a reconsolidation window)", "requestBody": body(
                 {"type": "object", "properties": {"task": S, "meta": {"type": "object"}}}),

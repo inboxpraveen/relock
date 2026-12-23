@@ -174,6 +174,8 @@ def cmd_attention(args: argparse.Namespace, mem: Memory) -> int:
         print(f"          failed {r['failures']} time(s) since {r['since'][:19]}, evidence {r['evidence']:g} of "
               f"{r['required']:.3g} needed")
         print(f"          last error: {truncate(' '.join(str(r['last_error']).split()), 200)}")
+        if r["judged"]:
+            print(f"          the model said: {truncate(' '.join(r['judged'].split()), 200)}")
         print(f"          next: {r['next']}")
     if not shown:
         print("nothing needs you")

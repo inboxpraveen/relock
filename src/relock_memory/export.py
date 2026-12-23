@@ -21,9 +21,9 @@ from typing import Any
 
 from .episode import _for_prompt, _trusted_citations, evidence_for_rewriter, trusted_task
 from .memory import Memory
-from .rewriters import RewriteRequest, build_prompt
+from .rewriters import RewriteRequest, build_prompt, corrected
 from .stores.sqlite import SQLiteStore
-from .types import NotFoundError
+from .types import Item, NotFoundError
 
 
 def _episode_task(memory: Memory, episode_id: str | None) -> str:
@@ -34,6 +34,15 @@ def _episode_task(memory: Memory, episode_id: str | None) -> str:
         return trusted_task(ep.get("task") or "", ep["meta"], memory.policy)
     except NotFoundError:  # removed since; the prompt then lacks the task the rewriter saw
         return ""
+
+
+def _completion(new: Item, stated: bool) -> str:
+    """The reply the prompt asks for: with no stated correction it names the cause first."""
+    ops = new.delta or []
+    if stated:
+        return json.dumps({"ops": ops, "rationale": new.reason or ""})
+    clause = next((o.get("id") for o in ops if o["op"] != "add"), None)
+    return json.dumps({"why": new.reason or "", "cause": "clause" if clause else "missing", "clause": clause, "ops": ops})
 
 
 def rewrite_records(memory: Memory) -> Iterator[dict[str, Any]]:
@@ -51,7 +60,10 @@ def rewrite_records(memory: Memory) -> Iterator[dict[str, Any]]:
         if policy.edit_scope == "cited":  # as the episode does: only trusted citations narrow the edit
             cited = {c for e in errors for c in _trusted_citations(e, policy)}
             editable = frozenset(cited) if cited else None
-        request = RewriteRequest(item=old, evidence=_for_prompt(evidence), editable=editable,
+        events = memory.store.events(item_id=new.id, episode_id=new.episode_id, type_="rewrite")
+        others = tuple(memory.get(i, v) for event in events if event["version"] == new.version
+                       for i, v in event["data"].get("others") or ())
+        request = RewriteRequest(item=old, others=others, evidence=_for_prompt(evidence), editable=editable,
                                  task=_episode_task(memory, new.episode_id), max_ops=policy.max_ops,
                                  max_clause_chars=policy.max_clause_chars)
         yield {
@@ -65,7 +77,7 @@ def rewrite_records(memory: Memory) -> Iterator[dict[str, Any]]:
             "author": new.author,
             "created_at": new.created_at,
             "prompt": build_prompt(request),
-            "completion": json.dumps({"ops": new.delta or [], "rationale": new.reason or ""}),
+            "completion": _completion(new, corrected(request)),
             "rejected": [c.text for c in old.clauses],
             "chosen": [c.text for c in new.clauses],
             "evidence": [{"source": ev.source, "class": ev.error_class, "weight": e["weight"],

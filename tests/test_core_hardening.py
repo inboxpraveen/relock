@@ -330,7 +330,7 @@ def test_transient_wording_in_an_error_message_never_counts(mem, orders, message
         ep.recall("fetch orders by date")
         [obs] = ep.tool_result("get_orders", error=message)
         assert obs.decision.verdict is rl.Verdict.BLOCKED
-    assert rl.Signal.tool_error("invalid date").error_class is rl.ErrorClass.UNKNOWN
+    assert rl.Signal.tool_error("that did not work").error_class is rl.ErrorClass.UNKNOWN
 
 
 # ---------------------------------------------------------------- authoring and policy

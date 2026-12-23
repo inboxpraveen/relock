@@ -749,10 +749,12 @@ class Episode:
             return Decision(Verdict.DECLINED, f"rewriter raised {type(e).__name__}: {e}", **base)
         if proposal is None or not proposal.ops:
             failure = getattr(rewriter, "last_error", None)
-            why = f"rewriter proposed no change ({failure})" if failure else "rewriter proposed no change"
+            judged = None if failure else getattr(rewriter, "last_reason", None)
+            why = "rewriter proposed no change" + (f" ({failure})" if failure else f": {judged}" if judged else "")
             self._drop_authoritative(pending, why)
             self.memory._emit("declined", episode_id=self.id, item_id=item_id, version=current.version,
-                              data={"reason": why, "unreachable": str(failure).startswith(LLM_CALL_FAILED), **asked})
+                              data={"reason": why, "unreachable": str(failure).startswith(LLM_CALL_FAILED),
+                                    **({"judged": judged} if judged else {}), **asked})
             self.memory._note_stuck(current, len(pending), rewriter, bool(asked["corrections"]))
             return Decision(Verdict.DECLINED, why, **base)
         try:
@@ -784,6 +786,8 @@ class Episode:
         data = {"delta": [o.to_dict() for o in proposal.ops], "changes": clause_diff(current.clauses, new_clauses),
                 "evidence": plan.asked["evidence"], "author": proposal.author, "rationale": proposal.rationale,
                 "prior": list(self.policy.new_version_prior),
+                # What the prompt said besides the item and its evidence, to rebuild it for an export.
+                **({"others": [[o.id, o.version] for o in plan.request.others]} if plan.request.others else {}),
                 **({"explained": list(plan.explained)} if plan.explained else {})}
         try:
             if self.policy.require_review:

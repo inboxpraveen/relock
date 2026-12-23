@@ -304,34 +304,86 @@ _SQLSTATE_TRANSIENT_CODES = frozenset({"55P03", "55006",  # lock not available, 
                                        "25P02"})  # the transaction had already failed: an earlier error's echo
 _SQLSTATE_PROGRAMMATIC = frozenset({"0A", "21", "22", "23", "26", "28", "3D", "3F", "42", "44", "P0"})
 
-# Error *messages* (from the HTTP API, ``tool_result(error="...")``, or an exception of a type
-# that says nothing) are judged only by clear wording; everything else stays unknown (half weight).
+# Error *messages* (from the HTTP API, MCP, ``tool_result(error="...")``, or an exception of a type
+# that says nothing) are judged by what they say, not by the code they quote: a file called throttle.ts
+# or line 502 of a listing is no outage. What matches neither list stays unknown (half weight).
+_TRACEBACK = "Traceback (most recent call last):"
+_EXCEPTION_NAME = re.compile(r"^(?:[\w.]+\.)?(\w*(?:Error|Exception|Timeout|Expired))\b(?=[:(]|\s*$)", re.MULTILINE)
+_QUOTED_CODE = re.compile(
+    r"^[ >]*\d+ \|.*$"  # a compiler's or test runner's listing: "502 |   self.pos = offset;"
+    r"|`[^`\n]{1,80}`|(?<=\w )(?P<q>['\"])-{0,2}[\w.:-]{1,60}(?P=q)"  # function `throttle`, option '--timeout' (not JSON values)
+    r"|\b(?:argument|parameter|option|field|property|key|setting)s?\b[ :=]*[`'\"]?-{0,2}\w*time_?out\w*"
+    r"|[\w.@-]*[/\\][\w./\\@-]*\w|\b[\w-]+\.(?:[cm]?[jt]sx?|py|rs|go|java|kt|rb|php|cs|cpp|c|h|sql|sh|ya?ml|json|toml)\b",
+    re.IGNORECASE | re.MULTILINE)
+# A status code right at the start counts only if a reason, JSON or nothing follows: not "500 passed, 1 failed".
+_THEN = r"(?=\s*(?:\Z|\n|[\[{<]|: |(?-i:[A-Z][A-Z_]{3,}\b)))"
+_STATUS = r"(?:\b(?:http|http ?error|status|status[ _]?code|error code)(?: code)?[\"' :=(]*|\bhttp/\d(?:\.\d)? |[\"']code[\"']: ?)"
+_OUTAGE_CODES, _CALL_CODES = r"(?:408|425|429|5\d\d)\b", r"4\d\d\b"  # outages are tried first
 _TRANSIENT_MESSAGE = re.compile(
     r"\btimed[ -]?out\b|\btime[ -]?outs?\b(?! (?:must|should|argument|parameter|value|option)\b)"
-    r"|\brate[ -]?limit|\btoo many (?:requests|connections)\b|\bthrottl|\boverloaded\b"
-    r"|\b(?:temporarily|service) unavailable\b|\btry again later\b|\bbad gateway\b|\binternal server error\b"
-    r"|\bconnection (?:was )?(?:reset|refused|aborted|closed|lost|terminated|timed)\b|\blost connection\b"
-    r"|\bclosed the connection\b|\bhas gone away\b|\bname resolution\b|\bnetwork is unreachable\b"
-    r"|\bdatabase (?:table )?is locked\b|\bdeadlock (?:detected|found)\b|\bcould not serialize access\b"
-    r"|\b(?:http|status|error code)(?: code)?[ :=]*(?:408|425|429|5\d\d)\b",
+    r"|\brate[ -]?limit|\brate exceeded\b|\btoo many (?:requests|connections|clients)\b|\bthrottl|\boverloaded\b"
+    r"|\b(?:temporarily|service|currently) una(?:vailable|ble)\b|\btemporary (?:failure|error|issue|problem|outage)\b"
+    r"|\btry again (?:later|in|shortly)\b|\b(?:bad gateway|gateway time-?out|internal server error|internalerror)\b"
+    r"|\bconnection (?:was |is |has been )?(?:reset|refused|aborted|closed|lost|terminated|timed)\b|\blost connection\b"
+    r"|\bconnection to [^\n]{1,80} was refused\b|\bfailed to establish a new connection\b|\bupstream connect error\b"
+    r"|\bsocket hang up\b|\bfetch failed\b|\bclosed the connection\b|\bhas gone away\b|\bname resolution\b"
+    r"|\bgetaddrinfo\b|\bno route to host\b|\bnetwork is unreachable\b|\bdeadline[ _]?exceeded\b"
+    r"|\bmax retries exceeded\b|\bUNEXPECTED_EOF_WHILE_READING\b"
+    r"|\bdatabase (?:table )?is locked\b|\bdatabase system is (?:starting up|shutting down)\b"
+    r"|\bdeadlock (?:detected|found)\b|\bcould not (?:serialize access|obtain lock)\b"
+    r"|\b(?:ECONN(?:RESET|REFUSED|ABORTED)|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|EHOSTUNREACH|ENETUNREACH)\b"
+    r"|(?-i:\b(?:UNAVAILABLE|RESOURCE_EXHAUSTED|\w+_UNREACHABLE)\b)|\bcode = unavailable\b"
+    r"|\((?:serviceunavailable|slowdown|requestlimitexceeded)\)"
+    rf"|{_STATUS}{_OUTAGE_CODES}|(?:\A\W{{0,3}}|\berror:? ){_OUTAGE_CODES}{_THEN}",
     re.IGNORECASE)
 _PROGRAMMATIC_MESSAGE = re.compile(
-    r"\b(?:http|status|error code)(?: code)?[ :=]*4\d\d\b"  # transient ones were matched before
-    r"|\bsyntax error\b|\berror in your sql syntax\b|\bno such (?:table|column|function|option|command)\b"
-    r"|\bhas no column named\b|\bambiguous column\b|\bunrecognized (?:token|arguments?|option)\b"
-    r"|\bunknown (?:column|table|option|argument|parameter|field)\b"
-    r"|\b(?:column|relation|table|function|schema|field|operator)\b[^\n]{0,120}\bdoes(?: not|n't) exist\b"
-    r"|\bvalidation errors?\b|\bunexpected keyword argument\b|\bmissing \d* ?required\b"
-    r"|^(?:[\w.]+\.)?(?:Value|Type|Key|Attribute|Validation|Syntax|Reference)Error\b",
-    re.IGNORECASE)
+    rf"{_STATUS}{_CALL_CODES}|(?:\A\W{{0,3}}|\berror:? ){_CALL_CODES}{_THEN}"
+    r"|\b4\d\d (?:client error|bad request|unauthorized|forbidden|not found|gone|conflict|unprocessable)\b"
+    r"|\bsyntax ?error\b|\berror in your sql syntax\b|\bno such (?:table|column|function|option|command|file)\b"
+    r"|\bhas no (?:column named|attribute)\b|\bambiguous column\b"
+    r"|\b(?:cannot query|could(?: not|n't) find|cannot find) (?:field|remote ref|function|name|module|value|method|symbol)\b"
+    r"|\b(?:unrecognized|unrecognised|unknown|unexpected|unpermitted|undeclared|undefined) (?:keyword )?"
+    r"(?:token|column|table|option|argument|arguments|parameter|parameters|field|fields|flag|property|key|command|name"
+    r"|input|variable|method|type|enum)\b"
+    r"|\b(?:column|relation|table|function|schema|field|operator|template|key|user|path|property)\b[^\n]{0,120}"
+    r"\bdoes(?: not|n't) exist\b"
+    r"|\bvalidation[ _]?errors?\b|\bmissing \d* ?required\b|\b(?:field|fields|header|parameter|argument|property)\b"
+    r"[^\n]{0,60}\b(?:is|are) (?:required|missing)\b|\bfield required\b|\brequired (?:field|fields|header|parameter)\b"
+    r"|\bis not (?:a )?(?:valid|supported|allowed|permitted|recognized|recognised|included in|one of|defined|function)\b"
+    r"|\bnot a valid\b|\bis invalid\b|\binvalid (?:\w+ )?(?:value|argument|parameter|request|type|format|integer|number"
+    r"|date|input|option|choice|token|syntax|json|identifier|name|field|attribute|tag|command|email|url)\b"
+    r"|\bdoes(?: not|n't) match\b|\bmust (?:be|match|contain|have|specify|include|start|end|not)\b"
+    r"|\b(?:out of|outside(?: the)?(?: allowed)?) range\b|\bcommand not found\b|: not found$"
+    r"|\b(?:permission|access) denied\b|\bnot authorized\b|\bmethod not allowed\b"
+    r"|(?-i:\b(?:INVALID_\w+|NOT_FOUND|PERMISSION_DENIED|FAILED_PRECONDITION|ALREADY_EXISTS|UNAUTHENTICATED|OUT_OF_RANGE"
+    r"|UNPROCESSABLE_\w+|\w+_NOT_FOUND|\w+_MISSING)\b)"
+    r"|\b\w*(?:invalidrequest|invalidargument|invalidparameter|badrequest|accessdenied|notfound|unprocessable)\w*\b",
+    re.IGNORECASE | re.MULTILINE)
+# Names of errors in the code itself. They are about the call whatever words follow: KeyError: 'timeout'.
+_CODE_ERRORS = ("syntaxerror", "nameerror", "referenceerror", "attributeerror", "keyerror", "indexerror", "typeerror",
+                "importerror", "modulenotfounderror", "indentationerror", "valueerror", "notimplementederror")
+_JUDGED = 2000
 
 
 def classify_message(message: str) -> ErrorClass:
-    """Classify a failure known only by its message: clear transient wording first, then a clear
-    contract violation (an HTTP 4xx, a SQL error, a validation error), else unknown."""
-    if _TRANSIENT_MESSAGE.search(message):
+    """Classify a failure known only by its message: by the exception it names, then clear outage
+    wording, then a clear contract violation (an HTTP 4xx, a SQL error, a validation error), else unknown."""
+    if len(message) > 2 * _JUDGED:  # what went wrong is said at one of the ends
+        message = f"{message[:_JUDGED]}\n{message[-_JUDGED:]}"
+    named = next(reversed(list(_EXCEPTION_NAME.finditer(message))), None)  # the last is what was finally raised
+    name = named.group(1).lower() if named else ""
+    if named and _TRACEBACK in message:  # the frames before it quote code
+        message = message[named.start():]
+    if any(h in name for h in _TRANSIENT_NAME_HINTS) or "fetch failed" in message:
         return ErrorClass.TRANSIENT
-    return ErrorClass.PROGRAMMATIC if _PROGRAMMATIC_MESSAGE.search(message) else ErrorClass.UNKNOWN
+    if name in _CODE_ERRORS:
+        return ErrorClass.PROGRAMMATIC
+    said = _QUOTED_CODE.sub(" ", message)
+    if _TRANSIENT_MESSAGE.search(said):
+        return ErrorClass.TRANSIENT
+    if any(h in name for h in _PROGRAMMATIC_NAME_HINTS) or _PROGRAMMATIC_MESSAGE.search(message):
+        return ErrorClass.PROGRAMMATIC
+    return ErrorClass.UNKNOWN
 
 
 def _stderr(exc: BaseException) -> str:
