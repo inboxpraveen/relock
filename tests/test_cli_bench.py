@@ -115,6 +115,12 @@ def test_structural_bench_mechanism():
     assert agg["append-notes"]["L0"]["learn_errors_mean"] == 1.0
 
 
+def test_bench_does_not_warn_about_the_rules_it_breaks_on_purpose(tmp_path, capsys, caplog):
+    assert main(["bench", "--seeds", "0", "--loads", LOADS[0].name, "--out", str(tmp_path)]) == 0
+    assert "structural:" in capsys.readouterr().out
+    assert not caplog.records
+
+
 def test_families_are_unambiguous():
     import random
 

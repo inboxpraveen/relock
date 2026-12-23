@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import time
@@ -44,7 +45,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode in ("structural", "both"):
         t = time.time()
-        recs = run_structural(cfg)
+        log = logging.getLogger("relock_memory")
+        level = log.level
+        log.setLevel(logging.ERROR)  # rules that keep failing are the point here, not news
+        try:
+            recs = run_structural(cfg)
+        finally:
+            log.setLevel(level)
         paths = write_report(args.out, recs, cfg, "structural")
         print(f"structural: {len(recs)} probes in {time.time() - t:.1f}s -> {paths['md']}, {paths['svg']}")
 

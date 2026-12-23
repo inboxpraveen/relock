@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `relock bench` no longer prints hundreds of warnings about the rules it breaks on purpose.
+
 ## 0.6.0 - 2026-12-24
 
 We used relock the way real agents do, in long tasks, with shared tools, vague errors and many languages,
