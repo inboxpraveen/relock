@@ -477,15 +477,19 @@ class Episode:
         more than one time limit, however many items it concerns.
         """
         out = []
-        started: float | None = None
         limit = getattr(self.memory.rewriter, "timeout", None)
+        started: float | None = None
+        left: float | None = None  # of the limit, once the first item has used some of it
         down = False
         for obs, item_id in taken:
             if item_id is not None:
-                late = started is not None and isinstance(limit, (int, float)) and time.monotonic() - started >= limit
-                started = started or time.monotonic()
+                if started is None:
+                    started = time.monotonic()
+                elif isinstance(limit, (int, float)):
+                    left = limit - (time.monotonic() - started)
+                    down = down or left < limit / 10  # not worth asking a model for
                 try:
-                    decision = self._postpone(item_id) if down or late else self._reconsolidate(item_id)
+                    decision = self._postpone(item_id) if down else self._reconsolidate(item_id, left)
                     obs = replace(obs, decision=decision)
                     down = down or (decision.verdict is Verdict.DECLINED and (
                         LLM_CALL_FAILED in decision.reason or decision.reason.startswith(_RAISED)))
@@ -725,8 +729,8 @@ class Episode:
         return (f"the rewriter declined this evidence at {last['at'][:19]}; it is asked again after a new "
                 f"correction, at evidence {2 * data['weight']:.2f}, or in a while")
 
-    def _reconsolidate(self, item_id: str) -> Decision:
-        """Decide whether the evidence justifies a rewrite, and make it.
+    def _reconsolidate(self, item_id: str, time_left: float | None = None) -> Decision:
+        """Decide whether the evidence justifies a rewrite, and make it, in ``time_left`` seconds.
 
         The episode's lock is held to decide and to commit, never while the rewriter works: a model
         can take a minute, and other tool calls of this episode must not wait for it.
@@ -735,6 +739,8 @@ class Episode:
             plan = self._plan_rewrite(item_id)
         if isinstance(plan, Decision):
             return plan
+        if time_left is not None:
+            plan = replace(plan, request=replace(plan.request, time_left=time_left))
         claim = (item_id, plan.base["version"])
         # One fix at a time per version in this process: when an API changes, every agent fails at
         # once, and each would ask the model the same question. A person's correction never waits.
@@ -1066,17 +1072,31 @@ class Episode:
                     self._expectations[e.id] = replace(e, check=check)
             return [self._expectations.get(e.id, e) for e in exps]
 
-    def _take_over(self, tool: str) -> list[Expectation]:
-        """What a framework callback bound for the call of ``tool`` running in this context. The caller
-        records the outcome instead."""
+    def _take_over(self, tool: str, given: dict[str, Any]) -> list[Expectation]:
+        """What a framework callback bound for the call of ``tool`` with the arguments ``given`` that is
+        running in this context. The caller records the outcome instead."""
         with self._lock:
             waiting = [c for c in self._claims.get(tool, ()) if not c.taken]
-            if not waiting:
-                return []
             here = CLAIM.get()  # not set when the framework ran the callback in a context of its own
-            claim = next((c for c in waiting if c is here), waiting[0])
+            claim = next((c for c in waiting if c is here), None)
+            if claim is None and len(self._claims.get(tool, ())) > 1:
+                # Parallel calls: go by the arguments. Another call may have been refused before it got
+                # here, and its failure is the callback's to record.
+                claim = next((c for c in waiting if _same_arguments(c.args, given)), None)
+            elif claim is None and waiting:
+                claim = waiting[0]
+            if claim is None:
+                return []
             claim.taken = True
             return claim.expectations
+
+    def _rebind(self, exps: list[Expectation]) -> list[Expectation]:
+        """Reserve these predictions again for work that starts only now, as far as they are still free."""
+        with self._lock:
+            still = [self._expectations[e.id] for e in exps if e.id in self._expectations
+                     and e.id not in self._in_flight]
+            self._in_flight.update(e.id for e in still if not e.auto)
+            return still
 
     def _release_bindings(self, exps: list[Expectation]) -> None:
         with self._lock:
@@ -1162,6 +1182,14 @@ def _channel(tool: str | None, data: dict[str, Any]) -> tuple[str, str | None]:
 
 
 _RAISED = "rewriter raised"
+
+
+def _same_arguments(asked: Any, given: dict[str, Any]) -> bool:
+    """Whether a tool got what a framework was asked to call it with. It may have added defaults."""
+    try:
+        return isinstance(asked, dict) and all(k in given and bool(given[k] == v) for k, v in asked.items())
+    except Exception:  # arguments that can't be compared
+        return False
 
 
 def _by_agent(item: Item) -> bool:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import math
 import subprocess
 import threading
 import time
+import urllib.error
 
 import pytest
 
@@ -17,11 +19,14 @@ from relock_memory import (
     HintRewriter,
     LLMRewriter,
     Memory,
+    OpenAICompatibleEmbeddings,
     ToolError,
     Toolkit,
+    TransientToolError,
     Verdict,
     checks,
 )
+from relock_memory._util import call_key
 from relock_memory.retrieval import BM25Retriever, EmbeddingRetriever, HybridRetriever
 from relock_memory.signals import ErrorClass, Signal, classify_exception, classify_message
 from relock_memory.types import Item
@@ -158,6 +163,29 @@ def test_a_plain_function_that_returns_unfinished_work_is_judged_by_how_it_ends(
 
     asyncio.run(main())
     assert mem.get("o").confirmations == 0 and mem.pending("o")["evidence"] == 1
+
+
+@pytest.mark.filterwarnings("ignore:coroutine .* was never awaited")
+@pytest.mark.parametrize("make", ["coroutine", "generator"])
+def test_work_nobody_starts_leaves_the_prediction_to_the_next_call(mem, make):
+    async def work(): return 1
+    def gen(): yield 1
+
+    tool = mem.wrap({"coroutine": work, "generator": lambda: gen()}[make] if make == "generator" else lambda: work(),
+                    name="get_orders")
+    with mem.episode("t") as ep:
+        ep.use("o")
+        stated = ep.expect("o", "works", tool="get_orders")
+        promised = tool()
+        assert not ep._in_flight
+        ep.tool_result("get_orders", 1)
+        assert stated.id not in ep._expectations
+        if make == "generator":  # it starts late, after another call has settled the prediction
+            assert list(promised) == [1]
+        else:
+            promised.close()
+        assert not ep._in_flight
+    assert mem.get("o").confirmations == 1
 
 
 def test_work_that_cannot_be_followed_is_handed_on_unrecorded(mem):
@@ -355,6 +383,31 @@ def test_a_langchain_tool_keeps_the_check_it_was_wrapped_with(mem, handler, is_a
     assert statuses(mem) == ["pending", "pending"] and mem.get("o").confirmations == 0
 
 
+def test_parallel_langchain_calls_keep_their_own_outcomes(mem):
+    tools = pytest.importorskip("langchain_core.tools")
+    from relock_memory.integrations.langchain import AsyncRelockCallbackHandler
+
+    def get(day: int):
+        time.sleep(0.01)
+        return {"error": "bad day"} if day < 0 else {"rows": day}
+
+    tool = tools.StructuredTool.from_function(mem.wrap(get, name="get_orders", check=checks.no_error()),
+                                              name="get_orders", description="d")
+    handler = AsyncRelockCallbackHandler(mem)
+
+    async def main():
+        async with mem.aepisode("t") as ep:
+            ep.use("o")
+            await asyncio.gather(*[tool.ainvoke({"day": d}, config={"callbacks": [handler]})
+                                   for d in ("soon", 1, -5, 2)], return_exceptions=True)
+            assert not ep._claims and not ep._in_flight
+
+    for _ in range(5):
+        asyncio.run(main())
+    seen = kinds(mem)
+    assert seen.count("prediction_error") == 10 and seen.count("confirm") + seen.count("confirm_ignored") == 10
+
+
 # --------------------------------------------------------------------- people's corrections
 def test_a_persons_correction_survives_a_fix_that_was_being_written(mem):
     go = {"tool": threading.Event(), "human": threading.Event()}
@@ -451,6 +504,22 @@ def test_one_call_waits_for_one_time_limit_however_many_items_share_the_tool():
             assert time.perf_counter() - started < 1.0
     assert len(obs) == 5 and [o.verdict for o in obs[1:]] == [Verdict.PENDING] * 4
     assert all(m.pending(f"k{i}")["evidence"] == 2 for i in range(5))
+    m.close()
+
+
+def test_a_slow_model_is_not_given_a_full_limit_for_each_item():
+    m = Memory(":memory:", rewriter=LLMRewriter(
+        lambda p: (time.sleep(0.4), '{"why": "", "cause": "call", "ops": []}')[1], timeout=0.5))
+    for i in range(4):
+        m.add(f"Refund {i}", [f"Pass amount {i} in dollars."], key=f"k{i}", tools=["refund"])
+    for _ in range(2):
+        with m.episode("t") as ep:
+            for i in range(4):
+                ep.use(f"k{i}")
+            started = time.perf_counter()
+            ep.tool_result("refund", error=ToolError("bad"))
+            took = time.perf_counter() - started
+    assert 0.4 <= took < 0.75
     m.close()
 
 
@@ -604,7 +673,33 @@ def test_redact_leaves_relocks_own_notes_alone():
     m.close()
 
 
+def test_a_failing_hook_does_not_leak_what_redact_hides(caplog):
+    def hook(event):
+        if event["type"] == "prediction_error":
+            raise RuntimeError("hook")
+
+    m = Memory(":memory:", redact=lambda t: t.replace(SECRET, "[key]"), on_event=hook)
+    m.add("O", ["x"], key="o", tools=["t"])
+
+    @m.wrap(name="t")
+    def tool(): raise ToolError(f"bad {SECRET}")
+
+    with m.episode("t") as ep:
+        ep.use("o")
+        with pytest.raises(ToolError):
+            tool()
+    m.close()
+    assert "hook raised" in caplog.text and SECRET not in caplog.text
+
+
 # --------------------------------------------------------------------- embeddings
+def refused(status):
+    """What OpenAICompatibleEmbeddings raises for an HTTP error."""
+    error = (ToolError if status < 500 else TransientToolError)(f"embeddings endpoint HTTP {status}")
+    error.__cause__ = urllib.error.HTTPError("http://e", status, "no", None, None)
+    return error
+
+
 def items(*texts):
     return [Item(id=f"i{n}", version=1, title=t, clauses=()) for n, t in enumerate(texts)]
 
@@ -630,7 +725,7 @@ def test_an_item_the_model_refuses_is_left_out_once():
     def embed(texts):
         calls.append(len(texts))
         if any(len(t) > 500 for t in texts):
-            raise ToolError("embeddings endpoint HTTP 400: input is too long")
+            raise refused(400)
         return [vector(t) for t in texts]
 
     pool = items(*[f"Topic {n}" for n in range(40)], "Refund a purchase", "long " * 200)
@@ -645,7 +740,7 @@ def test_an_item_the_model_refuses_is_left_out_once():
 def test_a_query_the_model_refuses_does_not_switch_it_off():
     def embed(texts):
         if any(not t.strip() or len(t) > 5000 for t in texts):
-            raise ToolError("embeddings endpoint HTTP 400: bad input")
+            raise refused(400)
         return [[1.0, 0.0] if any(w in t for w in ("refund", "money")) else [0.0, 1.0] for t in texts]
 
     pool = items("how to refund", "how to ship")
@@ -670,14 +765,99 @@ def test_an_outage_rests_the_embeddings_and_everything_refused_gives_up():
 
     def picky(texts):
         calls.append(len(texts))
-        if len(texts) > 1 or texts != ["q"]:
-            raise ToolError("HTTP 400")
+        if texts != ["q"]:
+            raise refused(422)
         return [[1.0]]
 
     calls.clear()
-    with pytest.raises(ToolError):
-        EmbeddingRetriever(picky).rank("q", items(*[f"t{n}" for n in range(2000)]), 1)
+    r = EmbeddingRetriever(picky)
+    with pytest.raises(RuntimeError, match="refused"):
+        r.rank("q", items(*[f"t{n}" for n in range(2000)]), 1)
     assert len(calls) < 80
+    with pytest.raises(RuntimeError, match="every item"):
+        r.rank("q", items("a", "b", "c"), 1)
+    assert not r._cache  # it may well be the endpoint, so nothing is held against the items
+
+
+def test_many_refused_items_are_found_over_several_searches():
+    def embed(texts):
+        if any(len(t) > 500 for t in texts):
+            raise refused(400)
+        return [vector(t) for t in texts]
+
+    pool = items(*["long " * 200 if n % 8 == 0 else f"Topic {n}" for n in range(1, 257)], "Refund a purchase")
+    r = HybridRetriever(BM25Retriever(), EmbeddingRetriever(embed), retry_after=0.0)
+    for _ in range(12):
+        r.rank("give the money back", pool, 1)
+    assert r.rank("refunds", pool, 1)[0][0].title == "Refund a purchase"
+    assert len(r.retrievers[1]._cache) == len(pool)
+
+
+def test_a_large_table_as_an_argument_does_not_stop_the_event_loop(mem):
+    rows = [["abc", 1, 2.5]] * 400_000
+
+    @mem.wrap(name="get_orders")
+    async def tool(data): return 1
+
+    async def main():
+        longest = 0.0
+        async with mem.aepisode("t") as ep:
+            ep.use("o")
+            task = asyncio.create_task(tool({"rows": rows}))
+            while not task.done():
+                started = time.perf_counter()
+                await asyncio.sleep(0.001)
+                longest = max(longest, time.perf_counter() - started)
+        return longest
+
+    asyncio.run(main())
+    started = time.perf_counter()
+    call_key({"rows": rows})
+    whole = time.perf_counter() - started
+    assert asyncio.run(main()) < max(0.1, whole * 0.8)
+
+
+def test_calls_are_told_apart_by_their_arguments():
+    long = list(range(12_000))
+    same = [({"a": 1, "b": [1, {"c": 2}]}, {"b": [1, {"c": 2}], "a": 1}), ({"a": long}, {"a": list(long)})]
+    other = [({"a": [1, 2]}, {"a": [[1, 2]]}), ({"a": long}, {"a": [*long[:-1], -1]}), ({"a": "1"}, {"a": 1}),
+             ({"a": [[1], 2]}, {"a": [[1, 2]]}), ({"a": {"b": 1}}, {"a": {"b": {}}}), ({}, {"a": None})]
+    assert all(call_key(a) == call_key(b) == call_key(b, plain=True) for a, b in same)
+    assert all(call_key(a)[0] != call_key(b)[0] for a, b in other)
+    loop = []
+    loop.append(loop)
+    assert call_key(loop, plain=True) is None and call_key(loop) is not None
+    assert call_key({"a": {1: 2, "b": 3}}) is not None and call_key({"a": object()}, plain=True) is None
+
+@pytest.mark.parametrize("status", [401, 402, 403, 404, 429, 500, 522])
+def test_a_failure_that_is_not_about_the_text_is_not_held_against_the_items(status):
+    broken = []
+
+    def embed(texts):
+        if broken and texts != ["money"]:
+            raise refused(status)
+        return [[1.0, 0.0] if "refund" in t.lower() or t == "money" else [0.0, 1.0] for t in texts]
+
+    pool = items("Refund", "Ship", "Greet", "Pack", "Bill")
+    r = HybridRetriever(BM25Retriever(), EmbeddingRetriever(embed), retry_after=0.05)
+    broken.append(True)
+    assert r.rank("money", pool, 1) == []
+    broken.clear()
+    assert r.rank("money", pool, 1) == []  # resting: an endpoint that is down isn't asked every time
+    time.sleep(0.06)
+    assert r.rank("money", pool, 1)[0][0].title == "Refund"
+
+
+@pytest.mark.parametrize("status, kind", [(400, ToolError), (402, ToolError), (425, TransientToolError),
+                                          (500, TransientToolError), (522, TransientToolError)])
+def test_which_http_statuses_are_outages(monkeypatch, status, kind):
+    def fail(*a, **k):
+        raise urllib.error.HTTPError("http://e", status, "no", None, io.BytesIO(b"no"))
+
+    monkeypatch.setattr("urllib.request.urlopen", fail)
+    with pytest.raises(ToolError) as e:
+        OpenAICompatibleEmbeddings("http://e", "m")(["x"])
+    assert type(e.value) is kind
 
 
 def test_old_versions_leave_the_vector_cache_even_with_filters(mem):

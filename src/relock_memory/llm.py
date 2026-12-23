@@ -156,7 +156,7 @@ def _post(url: str, body: dict[str, Any], headers: dict[str, str], timeout: floa
                 return resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")[:500]
-            if e.code not in (408, 429, 500, 502, 503, 504):
+            if e.code not in (408, 425, 429) and e.code < 500:
                 raise ToolError(f"{what} endpoint HTTP {e.code}: {detail}") from e
             if attempt == retries:
                 raise TransientToolError(f"{what} endpoint HTTP {e.code}: {detail}") from e

@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -187,22 +188,56 @@ Call = tuple[str, bool]
 """Digest of a tool call's arguments, and whether two different digests mean different calls."""
 
 
+_PIECE = 5_000
+
+
+def _pieces(value: Any, default: Callable[[Any], str] | None, depth: int = 3) -> Iterator[str]:
+    """``value`` as text, a very long list in pieces. The JSON encoder holds the interpreter until it is
+    done, so in one go, a tool called with a large table would stop every other thread and the event loop."""
+    if isinstance(value, (list, tuple)) and len(value) > _PIECE:
+        yield "["
+        for at in range(0, len(value), _PIECE):
+            yield json.dumps(value[at:at + _PIECE], sort_keys=True, default=default)
+        yield "]"
+    elif depth and isinstance(value, (list, tuple)) and len(value) <= 50:
+        yield "["
+        for v in value:
+            yield from _pieces(v, default, depth - 1)
+            yield ","
+        yield "]"
+    elif depth and isinstance(value, dict) and len(value) <= 50 and all(isinstance(k, str) for k in value):
+        yield "{"
+        for k in sorted(value):
+            yield json.dumps(k) + ":"
+            yield from _pieces(value[k], default, depth - 1)
+            yield ","
+        yield "}"
+    else:
+        yield json.dumps(value, sort_keys=True, default=default)
+
+
 def call_key(args: Any, *, plain: bool = False) -> Call | None:
     """Identify a tool call by its arguments, so that a retry of the same call can be told from a
     changed one. The arguments themselves are never kept. ``None`` when they can't be read, or with
     ``plain`` when they hold anything but plain data."""
+    # An object without a repr of its own shows its address: the same one is the same object, but
+    # another may still be an equal argument built again.
+    def digest(pieces: Iterable[str]) -> Call:
+        found, telling = hashlib.sha256(), True
+        for text in pieces:
+            found.update(text.encode("utf-8", "surrogatepass"))
+            telling = telling and _ADDRESS.search(text) is None
+        return found.hexdigest(), telling
+
     try:
-        text = json.dumps(args, sort_keys=True, default=None if plain else repr)
+        return digest(_pieces(args, None if plain else repr))
     except Exception:  # mixed key types, a cycle, a repr that raises
         if plain:
             return None
-        try:
-            text = repr(args)
-        except Exception:
-            return None
-    # An object without a repr of its own shows its address: the same one is the same object, but
-    # another may still be an equal argument built again.
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest(), _ADDRESS.search(text) is None
+    try:
+        return digest([repr(args)])
+    except Exception:
+        return None
 
 
 def same_call(a: Call | None, b: Call | None) -> bool | None:

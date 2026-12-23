@@ -157,6 +157,7 @@ list of vectors. The model matters: [we compared six](results/search/README.md).
 - The text of each rule, and each search, is sent to that endpoint. Rules are sent up to 256 at a time,
   once per process, and again only when they change.
 - If the endpoint fails, relock logs a warning, searches by words alone, and tries again after 30 seconds.
+- If it refuses one rule, because the text is too long for example, that rule is found by its words only.
 
 **Your own index:** pass `retriever=` with any object that has
 `rank(query, items, k) -> list[(item, score)]`. `BM25Retriever`, `EmbeddingRetriever` and

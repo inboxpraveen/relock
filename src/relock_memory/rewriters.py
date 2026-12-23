@@ -55,6 +55,8 @@ class RewriteRequest:
     others: tuple[Item, ...] = ()
     """Other items the same failed calls were attributed to (they list the same tool), when none of
     the failures points at ``item`` alone. The fault may be theirs."""
+    time_left: float | None = None
+    """Seconds left for this answer, when the tool call has already waited for another item's fix."""
 
 
 @dataclass(frozen=True)
@@ -377,9 +379,9 @@ class LLMRewriter:
         :meth:`propose` ended that way."""
         return getattr(self._local, "reason", None)
 
-    def _ask(self, prompt: str, deadline: float | None) -> Any:
+    def _ask(self, prompt: str, limit: float | None, deadline: float | None) -> Any:
         """Call the model, for no longer than is left of ``timeout``."""
-        if deadline is None:
+        if limit is None or deadline is None:
             return self.llm(prompt)
         done = threading.Event()
         box: dict[str, Any] = {}
@@ -398,21 +400,23 @@ class LLMRewriter:
             threading.Thread(target=contextvars.copy_context().run, args=(call,), name="relock-llm",
                              daemon=True).start()
         if left <= 0 or not done.wait(left):
-            raise TimeoutError(f"no answer within {self.timeout:g}s")
+            raise TimeoutError(f"no answer within {limit:.3g}s")
         if "error" in box:
             raise box["error"]
         return box["reply"]
 
     def propose(self, request: RewriteRequest) -> Proposal | None:
         self.last_error = self._local.reason = None
-        deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        limits = [t for t in (self.timeout, request.time_left) if t is not None]
+        limit = min(limits) if limits else None
+        deadline = None if limit is None else time.monotonic() + limit
         prompt = build_prompt(request)
         editable = set(request.editable) if request.editable is not None else None
         feedback = ""
         raw = ""
         for _ in range(self.max_attempts):
             try:
-                raw = self._ask(prompt + feedback, deadline)
+                raw = self._ask(prompt + feedback, limit, deadline)
             except ReplyCutOff as e:  # the endpoint works, but another attempt would end the same way
                 self.last_error = str(e)
                 log.warning("relock rewriter %s: no edit for item %s v%d: %s", self.name, request.item.ref,

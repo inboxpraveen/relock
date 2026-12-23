@@ -24,11 +24,11 @@ import time
 from array import array
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from ._util import truncate
 from ._words import search_terms
-from .signals import ErrorClass, classify_exception
+from .signals import _status_code
 from .types import Item
 
 log = logging.getLogger("relock_memory")
@@ -259,9 +259,20 @@ def _dot(a: Sequence[float], b: Sequence[float]) -> float:
 
 _dot = getattr(math, "sumprod", _dot)  # Python 3.12+: several times faster
 
-_Vector = tuple[int, "array[float]", "float | None"]
-"""An item's version, its embedding and that vector's length: ``None`` if it holds NaN or infinity."""
+_Vector = tuple[int, "array[float]", "float | None", float]
+"""An item's version, its embedding, that vector's length (``None`` if it can't be used) and until when
+this holds: a text that was refused is tried again after a while."""
 _QUERY_END = 1500
+_REFUSED_S = 600.0
+
+
+def _about_the_text(error: BaseException) -> bool:
+    """Whether an embeddings endpoint refused this very text, as too long or malformed. Anything else,
+    such as an outage, a wrong key or spent credit, says nothing about it."""
+    status = _status_code(error)
+    if status is None and error.__cause__ is not None:
+        status = _status_code(error.__cause__)
+    return status in (400, 413, 422)
 
 
 def _norm(vec: Sequence[float]) -> float | None:
@@ -295,18 +306,24 @@ class EmbeddingRetriever:
     def _vectors(self, items: Sequence[Item], *, prune: bool) -> list[_Vector]:
         with self._lock:
             # Another query can prune the shared cache while this one waits on embed().
-            local = {i.id: v for i in items if (v := self._cache.get(i.id)) is not None and v[0] == i.version}
+            local = {i.id: v for i in items if (v := self._cache.get(i.id)) is not None and v[0] == i.version
+                     and v[3] > time.monotonic()}
         missing = [i for i in items if i.id not in local]
         refusals = [0]
+        accepted = any(v[3] == math.inf for v in local.values())
         for at in range(0, len(missing), self.batch_size):  # outside the lock: usually a network call
             batch = missing[at:at + self.batch_size]
             done: dict[str, _Vector] = {}
-            for i, v in zip(batch, self._embed_items(batch, refusals)):
-                vec = array("d", () if v is None else v)  # a quarter of a list's memory
-                done[i.id] = (i.version, vec, _norm(vec))
-            local.update(done)
-            with self._lock:
-                self._cache.update(done)
+            try:
+                self._embed_items(batch, refusals, done)
+            finally:  # what was found out before a failure is kept, so that the next search gets further
+                accepted = accepted or any(v[3] == math.inf for v in done.values())
+                if accepted:
+                    local.update(done)
+                    with self._lock:
+                        self._cache.update(done)
+            if not accepted:  # then it isn't about any one of these texts
+                raise RuntimeError("the embedding model refused the text of every item")
         with self._lock:
             if prune:
                 self._cache = local
@@ -314,25 +331,30 @@ class EmbeddingRetriever:
                 self._cache.update(local)
         return [local[i.id] for i in items]
 
-    def _embed_items(self, batch: Sequence[Item], refusals: list[int]) -> list[Any]:
-        """A vector for each item, or ``None`` for one the model refuses. The refused item is found by
-        halving the batch. Any other failure, such as an outage, is the caller's."""
+    def _embed_items(self, batch: Sequence[Item], refusals: list[int], done: dict[str, _Vector]) -> None:
+        """Put a vector for each item in ``done``, an empty one for an item the model refuses. The refused
+        item is found by halving the batch. Any other failure, such as an outage, is the caller's."""
         try:
             vecs = list(self.embed([i.search_text() for i in batch]))
         except Exception as e:
             refusals[0] += 1
-            # The query was embedded a moment ago, so a definite rejection is about these texts. If
-            # everything is refused all the same, stop asking.
-            if classify_exception(e) is not ErrorClass.PROGRAMMATIC or refusals[0] > 64:
+            if not _about_the_text(e):
                 raise
+            if refusals[0] > 64:  # enough for one search. Not from e: that would read as one bad text
+                raise RuntimeError(f"the embedding model refused too many items ({truncate(str(e), 200)})") from None
             if len(batch) == 1:
                 self._unusable(batch[0], f"{type(e).__name__}: {truncate(str(e), 200)}")
-                return [None]
+                done[batch[0].id] = (batch[0].version, array("d"), None, time.monotonic() + _REFUSED_S)
+                return
             half = len(batch) // 2
-            return self._embed_items(batch[:half], refusals) + self._embed_items(batch[half:], refusals)
+            self._embed_items(batch[:half], refusals, done)
+            self._embed_items(batch[half:], refusals, done)
+            return
         if len(vecs) != len(batch):
             raise ValueError(f"embed returned {len(vecs)} vectors for {len(batch)} items")
-        return vecs
+        for i, v in zip(batch, vecs):
+            vec = array("d", v)  # a quarter of a list's memory
+            done[i.id] = (i.version, vec, _norm(vec), math.inf)
 
     def _unusable(self, item: Item, why: str) -> None:
         level, self._warned = (logging.DEBUG if self._warned else logging.WARNING), True
@@ -373,7 +395,7 @@ class EmbeddingRetriever:
             raise ValueError("embed returned a vector for the query that isn't made of finite numbers")
         scored = []
         odd: list[tuple[Item, int]] = []
-        for item, (_, vec, nv) in zip(pool, self._vectors(pool, prune=candidates is None)):
+        for item, (_, vec, nv, _) in zip(pool, self._vectors(pool, prune=candidates is None)):
             if nv is None or not vec:
                 continue
             if len(vec) != len(qv):
@@ -417,7 +439,7 @@ class HybridRetriever:
 
     def _failed(self, n: int, error: Exception) -> None:
         self._failures[n] += 1
-        if classify_exception(error) is not ErrorClass.PROGRAMMATIC:  # a query it refused says nothing about the next
+        if not _about_the_text(error):  # a query it refused says nothing about the next one
             self._resting[n] = time.monotonic() + self.retry_after
         if self._failures[n] % 100 == 1:
             log.warning("relock: %s failed (%s: %s); this recall used the other retrievers. %d failure(s) so far, "

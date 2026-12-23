@@ -185,7 +185,8 @@ and also observed by the LangChain handler, is recorded once.
 ## Rewriters
 
 A `RewriteRequest` contains the current item, the admitted evidence (sanitised), the editable
-clause set and the limits. `detail_trusted=False` signals contribute their error class but never
+clause set, the limits, and `time_left`: the seconds this tool call may still wait, if it has already
+waited for another item's fix. `detail_trusted=False` signals contribute their error class but never
 their text. Implementations:
 
 - `HintRewriter`: deterministic, model-free. It applies the explicit `correction` carried by

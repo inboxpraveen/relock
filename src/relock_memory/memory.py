@@ -127,6 +127,14 @@ def _runs_here(future: Any) -> bool:
         return False
 
 
+def _given(signature: inspect.Signature | None, args: Any, kwargs: Any) -> dict[str, Any]:
+    """A call's arguments by name, as far as they can be told."""
+    try:
+        return dict(signature.bind(*args, **kwargs).arguments) if signature is not None else dict(kwargs)
+    except TypeError:
+        return dict(kwargs)
+
+
 def _call_of(signature: inspect.Signature | None, args: Any, kwargs: Any, *, plain: bool = False) -> Call | None:
     """Identify a call by its arguments, whether they were passed by position, name or default."""
     given: Any = (args, kwargs)
@@ -290,9 +298,9 @@ class Memory:
                 self._hook_failures += 1
                 n = self._hook_failures
                 if n == 1 or n % 1000 == 0:
-                    log.warning("relock on_event hook raised on a %r event (%d failure(s) so far); the event is "
-                                "still in the ledger. Further failures are logged every 1000th.", ev["type"], n,
-                                exc_info=True)
+                    self._log_failure("relock on_event hook raised on a %r event (%d failure(s) so far); the event is "
+                                      "still in the ledger. Further failures are logged every 1000th.", ev["type"], n,
+                                      level=logging.WARNING)
 
     def _redacted(self, value: Any) -> Any:
         """``value`` with ``redact`` applied to every string in it, as it would be stored."""
@@ -963,33 +971,35 @@ class Memory:
         except (TypeError, ValueError):  # some builtins have none
             signature = None
 
-        def bind() -> tuple[Episode | None, list[Any]]:
+        def bind(args: Any, kwargs: Any) -> tuple[Episode | None, list[Any], Any]:
+            """The episode and the predictions this call resolves, and how to identify the call."""
             ep = memory.current_episode()
+            exps: list[Any] = []
             if ep is None:
                 memory._note_unbound(tool)
-                return None, []
-            if ep._tool_claimed(tool):  # a framework callback (e.g. LangChain's) records this call
-                exps = ep._take_over(tool) if judge is not None else []
-                return (ep, ep._judge_by(exps, judge)) if exps else (None, [])
-            try:
-                return ep, ep._bind_tool(tool, refs, check=judge)
-            except Exception as e:  # instrumentation must never break the tool call
-                memory._note_bind_failure(tool, e)
-                return None, []
+            elif ep._tool_claimed(tool):  # a framework callback (e.g. LangChain's) records this call
+                if judge is not None:
+                    exps = ep._judge_by(ep._take_over(tool, _given(signature, args, kwargs)), judge)
+            else:
+                try:
+                    exps = ep._bind_tool(tool, refs, check=judge)
+                except Exception as e:  # instrumentation must never break the tool call
+                    memory._note_bind_failure(tool, e)
+            return (ep, exps, identify(args, kwargs)) if exps else (None, [], None)
 
-        async def abind() -> tuple[Episode | None, list[Any]]:
+        async def abind(args: Any, kwargs: Any) -> tuple[Episode | None, list[Any], Any]:
             if memory._ctx.get() is None:
-                return bind()
-            bound: list[tuple[Episode | None, list[Any]]] = []
+                return bind(args, kwargs)
+            bound: list[tuple[Episode | None, list[Any], Any]] = []
             abandoned = threading.Event()
 
             def release() -> None:
-                for ep, exps in bound:
+                for ep, exps, _ in bound:
                     if ep is not None:
                         ep._release_bindings(exps)
 
             def work() -> None:
-                bound.append(bind())
+                bound.append(bind(args, kwargs))
                 if abandoned.is_set():
                     release()
 
@@ -1002,9 +1012,11 @@ class Memory:
             return bound[0]
 
         def identify(args: Any, kwargs: Any) -> Callable[[], Call | None]:
-            """The call's arguments as a digest, taken before the tool runs, since it may change them.
-            Arguments that aren't plain data are only read if it is needed: their repr can be slow."""
-            key = _call_of(signature, args, kwargs, plain=True)
+            """The call's arguments as a digest. A list or dict is read before the tool runs, since it may
+            change them. The rest is only read if the digest is needed: it can be large or slow to read."""
+            key = None
+            if any(isinstance(a, (list, dict)) for a in (*args, *kwargs.values())):
+                key = _call_of(signature, args, kwargs, plain=True)
             return (lambda: key) if key is not None else (lambda: _call_of(signature, args, kwargs))
 
         def finish(ep: Episode, exps: list[Any], call: Callable[[], Call | None], **outcome: Any) -> None:
@@ -1027,8 +1039,12 @@ class Memory:
                     ep._release_bindings(exps)
                 raise
 
-        async def settle(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any) -> Any:
+        # ``promised``: the work was handed out by a plain function, and starts only now if at all.
+        async def settle(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any,
+                         promised: bool = False) -> Any:
             """Run an async tool to its end, and record how it ends."""
+            if promised:
+                exps = ep._rebind(exps)
             try:
                 result = await start()  # a call with the wrong arguments fails here, too
             except Exception as e:
@@ -1043,9 +1059,12 @@ class Memory:
         # What the consumer of a generator throws into it (as `contextmanager` does when the body of a
         # `with` fails) goes to the tool, which may clean up. It says nothing about the tool, so from then
         # on nothing is recorded.
-        def drive(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any) -> Generator[Any, Any, Any]:
+        def drive(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any,
+                  promised: bool = False) -> Generator[Any, Any, Any]:
             chunks: list[Any] = []
             thrown = False
+            if promised:
+                exps = ep._rebind(exps)
             try:
                 source = start()
                 chunk = next(source)
@@ -1076,10 +1095,13 @@ class Memory:
                 finish(ep, exps, call, result=chunks if keep_chunks else None)
             return value
 
-        async def adrive(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any) -> AsyncGenerator[Any, Any]:
+        async def adrive(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any,
+                         promised: bool = False) -> AsyncGenerator[Any, Any]:
             chunks: list[Any] = []
             thrown = False
             source: Any = None
+            if promised:
+                exps = ep._rebind(exps)
             try:
                 source = start()
                 chunk = await source.asend(None)
@@ -1114,17 +1136,17 @@ class Memory:
 
         def later(result: Any, ep: Episode, exps: list[Any], call: Any) -> Any:
             """A plain function's result that is still to come. How it ends is what counts, not that it was
-            promised."""
+            promised. Until it starts, if it ever does, the predictions are free for other calls."""
+            ep._release_bindings(exps)
             if inspect.iscoroutine(result):
-                return settle(lambda: result, ep, exps, call)
+                return settle(lambda: result, ep, exps, call, promised=True)
             if inspect.isgenerator(result):
-                return drive(lambda: result, ep, exps, call)
+                return drive(lambda: result, ep, exps, call, promised=True)
             if inspect.isasyncgen(result):
-                return adrive(lambda: result, ep, exps, call)
+                return adrive(lambda: result, ep, exps, call, promised=True)
             if asyncio.isfuture(result) and _runs_here(result):
-                return asyncio.ensure_future(settle(lambda: result, ep, exps, call))
-            ep._release_bindings(exps)  # some other thing to wait for: hand it on as it is, unrecorded
-            return result
+                return asyncio.ensure_future(settle(lambda: result, ep, exps, call, promised=True))
+            return result  # some other thing to wait for: hand it on as it is, unrecorded
 
         call_method = None if inspect.isroutine(fn) else type(fn).__call__  # a callable object's method
 
@@ -1134,18 +1156,18 @@ class Memory:
         if is_a(inspect.iscoroutinefunction):
             @functools.wraps(fn)
             async def awrapper(*args: Any, **kwargs: Any) -> Any:
-                ep, exps = await abind()
-                if ep is None or not exps:
+                ep, exps, call = await abind(args, kwargs)
+                if ep is None:
                     return await fn(*args, **kwargs)
-                return await settle(lambda: fn(*args, **kwargs), ep, exps, identify(args, kwargs))
+                return await settle(lambda: fn(*args, **kwargs), ep, exps, call)
 
             wrapped: Any = awrapper
         elif is_a(inspect.isasyncgenfunction):
             @functools.wraps(fn)
             async def agwrapper(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, Any]:
-                ep, exps = await abind()
-                source = (fn(*args, **kwargs) if ep is None or not exps else
-                          adrive(lambda: fn(*args, **kwargs), ep, exps, identify(args, kwargs)))
+                ep, exps, call = await abind(args, kwargs)
+                source = (fn(*args, **kwargs) if ep is None else
+                          adrive(lambda: fn(*args, **kwargs), ep, exps, call))
                 try:
                     chunk = await source.asend(None)
                     while True:
@@ -1166,19 +1188,18 @@ class Memory:
         elif is_a(inspect.isgeneratorfunction):
             @functools.wraps(fn)
             def gwrapper(*args: Any, **kwargs: Any) -> Generator[Any, Any, Any]:
-                ep, exps = bind()
-                if ep is None or not exps:
+                ep, exps, call = bind(args, kwargs)
+                if ep is None:
                     return (yield from fn(*args, **kwargs))
-                return (yield from drive(lambda: fn(*args, **kwargs), ep, exps, identify(args, kwargs)))
+                return (yield from drive(lambda: fn(*args, **kwargs), ep, exps, call))
 
             wrapped = gwrapper
         else:
             @functools.wraps(fn)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
-                ep, exps = bind()
-                if ep is None or not exps:
+                ep, exps, call = bind(args, kwargs)
+                if ep is None:
                     return fn(*args, **kwargs)
-                call = identify(args, kwargs)
                 try:
                     result = fn(*args, **kwargs)
                 except BaseException as e:
