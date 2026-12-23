@@ -24,6 +24,7 @@ try:
 except ImportError as e:  # pragma: no cover - depends on environment
     raise ImportError("the LangChain adapter needs langchain-core: pip install 'relock-memory[langchain]'") from e
 
+from ..episode import CLAIM, Claim
 from ..memory import Memory
 from ..signals import is_control_flow
 from .toolkit import Toolkit
@@ -41,34 +42,39 @@ class _Recorder:
         super().__init__()
         self.memory = memory
         self.ignore = set(ignore or ()) | {"recall_memory", "state_expectation", "report_outcome", "teach_memory"}
-        self._runs: dict[UUID, tuple[Any, list[Any], str, Any]] = {}
+        self._runs: dict[UUID, Claim] = {}
         self._lock = threading.Lock()
 
-    def _start(self, serialized: dict[str, Any] | None, input_str: str, run_id: UUID, kwargs: dict[str, Any]) -> None:
+    def _start(self, serialized: dict[str, Any] | None, input_str: str, run_id: UUID,
+               kwargs: dict[str, Any]) -> Claim | None:
         name = (serialized or {}).get("name") or kwargs.get("name") or ""
         if not name or name in self.ignore:
-            return
+            return None
         ep = self.memory.current_episode()
         if ep is None:
-            return
+            return None
         try:
             exps = ep._bind_tool(name, None)
         except Exception:  # instrumentation must never break the tool call
-            log.exception("relock failed to bind LangChain tool %r", name)
-            return
-        if exps:
-            ep._claim_tool(name)  # a @mem.wrap inside this tool leaves the recording to us
-            args = kwargs.get("inputs")
-            with self._lock:
-                self._runs[run_id] = (ep, exps, name, input_str if args is None else args)
+            self.memory._log_failure("relock failed to bind LangChain tool %r", name)
+            return None
+        if not exps:
+            return None
+        args = kwargs.get("inputs")
+        claim = Claim(ep, name, exps, input_str if args is None else args)
+        ep._claim_tool(claim)  # a @mem.wrap inside this tool leaves the recording to us, unless it has a check
+        with self._lock:
+            self._runs[run_id] = claim
+        return claim
 
     def _finish(self, run_id: UUID, output: Any = None, error: BaseException | None = None) -> None:
         with self._lock:
-            entry = self._runs.pop(run_id, None)
-        if entry is None:
+            claim = self._runs.pop(run_id, None)
+        if claim is None:
             return
-        ep, exps, name, args = entry
-        ep._release_tool(name)
+        ep, exps, args = claim.episode, claim.expectations, claim.args
+        if ep._release_tool(claim):  # the wrapped tool has recorded this call
+            return
         if is_control_flow(error):  # interrupt(), Command(goto=...), cancellation
             ep._release_bindings(exps)
         elif error is not None:
@@ -87,13 +93,16 @@ class RelockCallbackHandler(_Recorder, BaseCallbackHandler):
     with ``status="error"`` counts as a failure. A tool that *returns* an error string
     instead counts neither way.
 
-    A tool that is also wrapped with ``@mem.wrap`` is recorded once, by this handler.
+    A tool that is also wrapped with ``@mem.wrap`` is recorded once: by this handler, or by the wrapper
+    if it has a ``check``, which needs the result as the tool returned it.
     LangGraph interrupts and cancellations are not outcomes and are never recorded.
     """
 
     def on_tool_start(self, serialized: dict[str, Any] | None, input_str: str, *, run_id: UUID,
                       **kwargs: Any) -> None:
-        self._start(serialized, input_str, run_id, kwargs)
+        claim = self._start(serialized, input_str, run_id, kwargs)
+        if claim is not None:
+            CLAIM.set(claim)
 
     def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
         self._finish(run_id, output)
@@ -111,16 +120,18 @@ class AsyncRelockCallbackHandler(_Recorder, AsyncCallbackHandler):
 
     async def on_tool_start(self, serialized: dict[str, Any], input_str: str, *, run_id: UUID,
                             **kwargs: Any) -> None:
-        await self.memory._in_thread(self._start, serialized, input_str, run_id, kwargs)
+        claim = await self.memory._in_thread(self._start, serialized, input_str, run_id, kwargs)
+        if claim is not None:
+            CLAIM.set(claim)
 
     async def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
-        await self.memory._in_thread(self._finish, run_id, output)
+        await self.memory._in_waiting_thread(self._finish, run_id, output)
 
     async def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         if is_control_flow(error):  # possibly a cancellation: nothing may be awaited
             self._finish(run_id, error=error)
         else:
-            await self.memory._in_thread(self._finish, run_id, None, error)
+            await self.memory._in_waiting_thread(self._finish, run_id, None, error)
 
 
 def langchain_tools(toolkit: Toolkit) -> list[StructuredTool]:

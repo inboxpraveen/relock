@@ -14,9 +14,11 @@ import functools
 import hashlib
 import logging
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -82,6 +84,21 @@ class _Plan:
     asked: dict[str, Any]
 
 
+@dataclass
+class Claim:
+    """A tool call that a framework callback (LangChain's) records. A tool wrapped with a check of its
+    own takes it over, because the callback only sees the result as text."""
+
+    episode: Episode
+    tool: str
+    expectations: list[Expectation]
+    args: Any = None
+    taken: bool = False  # by the wrapper, or by the callback itself once the call has ended
+
+
+CLAIM: ContextVar[Claim | None] = ContextVar("relock_claim", default=None)
+
+
 class Episode:
     """One task attempt. Use as a context manager so it always re-locks."""
 
@@ -105,7 +122,7 @@ class Episode:
         self._in_flight: set[str] = set()  # explicit predictions reserved by a running tool
         self._n_expectations = 0
         self._rewrites: Counter[str] = Counter()
-        self._claims: Counter[str] = Counter()  # tools whose outcome a framework callback is recording
+        self._claims: dict[str, list[Claim]] = {}  # tool -> its calls that a framework callback is recording
         self._siblings: dict[str, list[Expectation]] = {}  # expectation id -> all that one tool call resolves
         # What this task's own calls say about its failures. Argument digests stay in memory only.
         self._failed_calls: dict[str, Call | None] = {}  # error id -> the call that failed
@@ -185,8 +202,9 @@ class Episode:
                tags: list[str] | None = None) -> Recall:
         """Retrieve the top-``k`` active items. Every returned item becomes labile."""
         self._ensure_open()
-        hits = self.memory._ranked_hits(query, k, kinds=kinds, tags=tags)
-        stored_query = truncate(self.memory._redacted(query), MAX_TEXT)
+        clean = self.memory._redacted(query)  # it may go to an embeddings endpoint, too
+        hits = self.memory._ranked_hits(clean, k, kinds=kinds, tags=tags)
+        stored_query = truncate(clean, MAX_TEXT)
         event = self.store.make_event("recall", episode_id=self.id, data={
             "query": stored_query, "hits": [{"ref": h.item.ref, "version": h.item.version, "score": round(h.score, 4)}
                                      for h in hits]})
@@ -194,20 +212,35 @@ class Episode:
             self._ensure_open()
             self.store.add_retrievals(self.id, stored_query,
                                       [(h.item.id, h.item.version, h.rank, h.score) for h in hits], event=event)
-            for h in hits:
-                self._show(h.item)
+            on_render = self._show([h.item for h in hits])
         self.memory._publish(event)
-        return Recall(query, hits, on_render=self._rendered)
+        return Recall(query, hits, on_render=on_render)
 
-    def _show(self, item: Item) -> None:
-        """The model is given this version: outcomes from now on speak for it."""
-        self._labile[item.id] = self._shown[item.id] = item
-        self._unseen.discard(item.id)
+    def _show(self, items: list[Item]) -> Callable[[list[str], list[str]], None]:
+        """The model is given these versions: outcomes from now on speak for them. Returns what to call
+        when they are rendered, since a token budget can keep some of them from the model after all."""
+        given = {i.id: i for i in items}
+        before = {i: self._shown[i] for i in given if i in self._shown and i not in self._unseen}
+        self._labile.update(given)
+        self._shown.update(given)
+        self._unseen.difference_update(given)
 
-    def _rendered(self, shown: list[str], dropped: list[str]) -> None:
-        with self._lock:
-            self._unseen.update(i for i in dropped if i in self._labile)
-            self._unseen.difference_update(shown)
+        def rendered(shown: list[str], dropped: list[str]) -> None:
+            with self._lock:
+                for i in shown:
+                    before[i] = given[i]
+                    if i in self._unseen or self._shown[i].version < given[i].version:
+                        self._shown[i] = given[i]
+                    self._unseen.discard(i)
+                for i in dropped:
+                    if self._shown.get(i) is not given[i]:
+                        continue  # a later recall has shown it since
+                    if i in before:  # the model still has the version it read earlier
+                        self._shown[i] = before[i]
+                    else:
+                        self._unseen.add(i)
+
+        return rendered
 
     def refresh(self) -> Recall:
         """The recalled items that have changed since the model last saw them.
@@ -219,10 +252,11 @@ class Episode:
         """
         self._ensure_open()
         with self._lock:
-            shown = dict(self._shown)
+            shown = {i: item for i, item in self._shown.items() if i not in self._unseen}
         current = self.memory.store.get_many(list(shown)) if shown else []
         changed = [i for i in current if i.version != shown[i.id].version and not i.archived]
         hits = [Hit(item, 1.0, rank) for rank, item in enumerate(changed)]
+        on_render = None
         if hits:
             event = self.store.make_event("recall", episode_id=self.id, data={
                 "query": "refresh", "hits": [{"ref": i.ref, "version": i.version} for i in changed]})
@@ -230,11 +264,10 @@ class Episode:
                 self._ensure_open()
                 self.store.add_retrievals(self.id, "refresh", [(i.id, i.version, n, 1.0) for n, i in
                                                                enumerate(changed)], event=event)
-                for item in changed:
-                    self._show(item)
+                on_render = self._show(changed)
             self.memory._publish(event)
         return Recall("refresh", hits, header="Updated procedures (they replace the versions shown earlier)",
-                      on_render=self._rendered)
+                      on_render=on_render)
 
     def use(self, ref: str | Item) -> Item:
         """Load one item by key or id (e.g. a named skill). It becomes labile like a recalled item."""
@@ -248,7 +281,7 @@ class Episode:
         with self._lock:
             self._ensure_open()
             self.store.add_retrievals(self.id, f"use:{item.ref}", [(item.id, item.version, 0, 1.0)], event=event)
-            self._show(item)
+            self._show([item])
         self.memory._publish(event)
         return item
 
@@ -258,7 +291,7 @@ class Episode:
         with self._lock:
             if item_id in self._labile:
                 item = self._labile[item_id]
-                self._show(item)
+                self._show([item])
                 return item
         return self.memory.get(item_id)
 
@@ -336,7 +369,7 @@ class Episode:
             self.store.add_expectation({
                 "id": exp.id, "episode_id": self.id, "item_id": item.id, "version": item.version,
                 "statement": exp.statement, "clause_ids": cited, "tool": tool,
-                "check_spec": getattr(exp.check, "spec", None), "auto": _auto,
+                "check_spec": self.memory._redacted(getattr(exp.check, "spec", None)), "auto": _auto,
             }, event=event)
             self._expectations[exp.id] = exp
             self._n_expectations += 1
@@ -354,7 +387,6 @@ class Episode:
         signal: Signal | None = None,
         matched: bool | None = None,
         args: Any = _MISSING,
-        _call: Callable[[], Call | None] | None = None,
     ) -> Observation:
         """Compare an outcome with its expectation and apply the write gates.
 
@@ -367,6 +399,12 @@ class Episode:
         the stored rule). They are only compared within this episode, and never stored or shown
         to a rewriter.
         """
+        return self._decide([self._take(expectation, result, error=error, signal=signal, matched=matched, args=args)])[0]
+
+    def _take(self, expectation: Expectation | str, result: Any = _MISSING, *,
+              error: BaseException | str | None = None, signal: Signal | None = None, matched: bool | None = None,
+              args: Any = _MISSING, _call: Callable[[], Call | None] | None = None) -> tuple[Observation, str | None]:
+        """Record an outcome. The second value is the item that still needs a decision, if any."""
         if _call is None and args is not _MISSING:
             _call = functools.partial(call_key, args)
         self._ensure_open()
@@ -382,10 +420,12 @@ class Episode:
             explicit_failure = signal is not None and signal.passed is False
             value = None if result is _MISSING else result
             returned = None
-            if signal is None and error is None and matched is None and exp.check is _UNJUDGED:
+            if signal is None and error is None and matched is None and (exp.check is None or exp.check is _UNJUDGED):
                 returned = returned_error(value)
-                if returned is not None and returned[1]:
-                    error = f"tool returned an error: {returned[0]}"
+                if returned is not None:
+                    returned = (truncate(self.memory._redacted(returned[0]), 400), returned[1])
+                    if returned[1]:
+                        error = f"tool returned an error: {returned[0]}"
             if signal is None:
                 signal = Signal.tool_error(error) if error is not None else Signal.ok()
             signal = self.memory._redacted_signal(signal)
@@ -421,12 +461,50 @@ class Episode:
                 if returned is not None:
                     self.memory._note_returned_error(exp.tool or "", returned[0])
                     return self._ignore_success(exp, signal, reason, outcome, "the tool returned what looks like an "
-                                                "error; not counted either way (say which with check=)")
-                return self._on_confirm(exp, signal, reason, outcome, _call)
+                                                "error; not counted either way (say which with check=)"), None
+                return self._on_confirm(exp, signal, reason, outcome, _call), None
             error_id, decision = self._on_error(exp, signal, reason, outcome, exc, _call)
-        if decision is None:  # the lock is released: writing a fix can mean waiting for a model
-            decision = self._reconsolidate(exp.item_id)
-        return Observation(exp.id, False, reason, decision, error_id)
+        if decision is None:
+            open_ = Decision(Verdict.PENDING, "", exp.item_id, exp.version)
+            return Observation(exp.id, False, reason, open_, error_id), exp.item_id
+        return Observation(exp.id, False, reason, decision, error_id), None
+
+    def _decide(self, taken: list[tuple[Observation, str | None]], *, quiet: bool = False) -> list[Observation]:
+        """Make the decisions that the failures of one tool call leave open.
+
+        All of them are recorded by now, so that a fix of the item at fault settles the call for the
+        others too. No lock is held: writing a fix can mean waiting for a model. One call waits for no
+        more than one time limit, however many items it concerns.
+        """
+        out = []
+        started: float | None = None
+        limit = getattr(self.memory.rewriter, "timeout", None)
+        down = False
+        for obs, item_id in taken:
+            if item_id is not None:
+                late = started is not None and isinstance(limit, (int, float)) and time.monotonic() - started >= limit
+                started = started or time.monotonic()
+                try:
+                    decision = self._postpone(item_id) if down or late else self._reconsolidate(item_id)
+                    obs = replace(obs, decision=decision)
+                    down = down or (decision.verdict is Verdict.DECLINED and (
+                        LLM_CALL_FAILED in decision.reason or decision.reason.startswith(_RAISED)))
+                except Exception:
+                    if not quiet:
+                        raise
+                    self.memory._log_failure("relock failed to act on a tool outcome")
+            out.append(obs)
+        return out
+
+    def _postpone(self, item_id: str) -> Decision:
+        """Leave the evidence for the next failure: this call has waited for the rewriter long enough."""
+        version = self._labile[item_id].version
+        evidence, required = self._evidence_level(item_id, version)
+        why = "the rewriter had no time left for this item, or could not be reached; the evidence waits"
+        if evidence + 1e-9 >= required:
+            self.memory._emit("rewrite_deferred", episode_id=self.id, item_id=item_id, version=version,
+                              data={"reason": why, "evidence": round(evidence, 4), "required": round(required, 4)})
+        return Decision(Verdict.PENDING, why, item_id, version, None, evidence, required)
 
     def _record_outcome(self, exp: Expectation, signal: Signal, outcome: dict[str, Any],
                         kind: str, data: dict[str, Any], *, error: dict[str, Any] | None = None,
@@ -563,7 +641,7 @@ class Episode:
             "expected": exp.statement,
             "expected_by": exp.author,
             "require_review": self.policy.require_review,
-            "check": getattr(exp.check, "spec", None),
+            "check": self.memory._redacted(getattr(exp.check, "spec", None)),
             "observed": reason,
             "outcome": outcome,
             "clause_ids": list(exp.clause_ids),
@@ -692,7 +770,7 @@ class Episode:
             return Decision(Verdict.PENDING, "no pending evidence", **base)
         if not authoritative and evidence + 1e-9 < required:
             return Decision(Verdict.PENDING, f"evidence {evidence:.2f} < required {required:.2f}", **base)
-        if self._rewrites[item_id] >= self.policy.max_rewrites_per_item_per_episode:
+        if self._budget_spent(item_id, authoritative):
             why = (f"rewrite budget for this item in this episode is spent "
                    f"({self.policy.max_rewrites_per_item_per_episode}); the evidence waits for a later episode")
             self.memory._emit("rewrite_deferred", episode_id=self.id, item_id=item_id, version=current.version,
@@ -716,9 +794,15 @@ class Episode:
         # When every failure was attributed to other items as well, the fault may be theirs.
         others: tuple[Item, ...] = ()
         siblings = [e["diff"].get("shared") or [] for e in pending]
+        shared_with = [i for i in dict.fromkeys(s["item"] for group in siblings for s in group) if i != item_id]
+        known = {i.id: i for i in self.store.get_many(shared_with)} if shared_with else {}
+        trusts_agent = Source.AGENT in self.policy.trusted_sources
         if editable is None and not authoritative and all(siblings):
-            ids_of_others = dict.fromkeys(s["item"] for group in siblings for s in group)
-            others = tuple(i for i in self.store.get_many([i for i in ids_of_others if i != item_id]) if not i.archived)
+            # What an agent wrote must not word, or draw to itself, the fix of a rule that a person wrote.
+            others = tuple(i for i in known.values() if not i.archived
+                           and (trusts_agent or _by_agent(current) or not _by_agent(i)))
+        # Nor does fixing an agent's own item settle the failures of the others.
+        settles = {i.id for i in known.values() if trusts_agent or not _by_agent(current) or _by_agent(i)}
         request = RewriteRequest(
             others=others,
             item=current,
@@ -729,7 +813,7 @@ class Episode:
             max_clause_chars=self.policy.max_clause_chars,
         )
         return _Plan(request=request, pending=pending, authoritative=authoritative, base=base,
-                     explained=tuple(s["expectation"] for group in siblings for s in group),
+                     explained=tuple(s["expectation"] for group in siblings for s in group if s["item"] in settles),
                      # Stored with a refusal, for _recently_declined.
                      asked={"evidence": list(ids), "weight": evidence, "corrections": corrections,
                             "rewriter": _rewriter_name(self.memory.rewriter)})
@@ -741,15 +825,16 @@ class Episode:
         try:
             proposal = rewriter.propose(request)
         except Exception as e:  # never let a rewriter crash the agent
-            log.warning("relock rewriter %s raised on item %s v%d (episode %s); the item is unchanged",
-                        _rewriter_name(rewriter), item_id, current.version, self.id, exc_info=True)
+            said = truncate(self.memory._redacted(f"{type(e).__name__}: {e}"), MAX_TEXT)
+            self.memory._log_failure("relock rewriter %s raised on item %s v%d (episode %s); the item is unchanged",
+                                     _rewriter_name(rewriter), item_id, current.version, self.id, level=logging.WARNING)
             self._drop_authoritative(pending, f"the rewriter raised {type(e).__name__}")
             self.memory._emit("rewriter_error", episode_id=self.id, item_id=item_id, version=current.version,
-                              data={"error": f"{type(e).__name__}: {e}", "unreachable": True, **asked})
-            return Decision(Verdict.DECLINED, f"rewriter raised {type(e).__name__}: {e}", **base)
+                              data={"error": said, "unreachable": True, **asked})
+            return Decision(Verdict.DECLINED, f"{_RAISED} {said}", **base)
         if proposal is None or not proposal.ops:
-            failure = getattr(rewriter, "last_error", None)
-            judged = None if failure else getattr(rewriter, "last_reason", None)
+            failure = self.memory._redacted(getattr(rewriter, "last_error", None))
+            judged = None if failure else self.memory._redacted(getattr(rewriter, "last_reason", None))
             why = "rewriter proposed no change" + (f" ({failure})" if failure else f": {judged}" if judged else "")
             self._drop_authoritative(pending, why)
             self.memory._emit("declined", episode_id=self.id, item_id=item_id, version=current.version,
@@ -774,7 +859,14 @@ class Episode:
         why = None  # what may have changed while the rewriter was working; the evidence is kept
         if self.closed:
             why = "the episode re-locked before the fix was ready; the evidence waits for a later episode"
-        elif self._rewrites[item_id] >= self.policy.max_rewrites_per_item_per_episode:
+        elif self._labile[item_id].version != current.version:
+            # Another call of this task fixed the item while this fix was being written. Say so, rather
+            # than call the budget spent: a person's correction is then applied to the new version.
+            moved = f"item moved to v{self._labile[item_id].version} while this fix was written; evidence is stale"
+            self.memory._emit("conflict", episode_id=self.id, item_id=item_id, version=current.version,
+                              data={"current_version": self._labile[item_id].version, "reason": moved})
+            return Decision(Verdict.CONFLICT, moved, **base)
+        elif self._budget_spent(item_id, plan.authoritative):
             why = (f"rewrite budget for this item in this episode is spent "
                    f"({self.policy.max_rewrites_per_item_per_episode}); the evidence waits for a later episode")
         if why:
@@ -809,6 +901,12 @@ class Episode:
         self.memory._publish(event)
         return Decision(Verdict.REWRITTEN, f"v{current.version} -> v{new.version} ({proposal.author})",
                         item_id, current.version, new.version, base["evidence"], base["required"], new.delta)
+
+    def _budget_spent(self, item_id: str, authoritative: bool) -> bool:
+        """The budget keeps automatic fixes from going back and forth. A person who corrects the agent
+        twice in one task is not held to it, except that a budget of 0 allows no rewrite at all."""
+        budget = self.policy.max_rewrites_per_item_per_episode
+        return budget == 0 or (not authoritative and self._rewrites[item_id] >= budget)
 
     def _drop_authoritative(self, pending: list[dict[str, Any]], why: str) -> None:
         """An authenticated correction the rewriter could not apply is closed, not left pending:
@@ -885,7 +983,7 @@ class Episode:
         if result is not None or not (signal is not None or error is not None):
             kwargs["result"] = result
         try:
-            return [self.observe(e, **kwargs) for e in exps]
+            return self._decide([self._take(e, **kwargs) for e in exps])
         finally:
             self._release_bindings(exps)
 
@@ -902,19 +1000,19 @@ class Episode:
 
     async def aobserve(self, *args: Any, **kwargs: Any) -> Observation:
         """:meth:`observe` for async code."""
-        return await self.memory._in_thread(self.observe, *args, **kwargs)
+        return await self.memory._in_waiting_thread(self.observe, *args, **kwargs)
 
     async def atool_result(self, *args: Any, **kwargs: Any) -> list[Observation]:
         """:meth:`tool_result` for async code."""
-        return await self.memory._in_thread(self.tool_result, *args, **kwargs)
+        return await self.memory._in_waiting_thread(self.tool_result, *args, **kwargs)
 
     async def acorrect(self, *args: Any, **kwargs: Any) -> Observation:
         """:meth:`correct` for async code."""
-        return await self.memory._in_thread(self.correct, *args, **kwargs)
+        return await self.memory._in_waiting_thread(self.correct, *args, **kwargs)
 
     async def aclose(self) -> dict[str, Any]:
         """:meth:`close` for async code; ``async with`` calls it."""
-        return await self.memory._in_thread(self.close)
+        return await self.memory._in_waiting_thread(self.close)
 
     def _bind_tool(self, tool: str, refs: list[str] | None, *, warn_unrecalled: bool = False,
                    reserve: bool = True, check: Any = None) -> list[Expectation]:
@@ -946,7 +1044,8 @@ class Episode:
                 open_ids = self._explicit.get((item.id, tool), ())
                 available = next((eid for eid in open_ids if eid not in self._in_flight), None)
                 if available:
-                    out.append(self._expectations[available])
+                    # A stated prediction says what will happen in words. The tool's own check judges it.
+                    out.append(self._judge_by([self._expectations[available]], check)[0])
                 elif refs or tool in item.tools or (self.policy.attribute_undeclared and not item.tools):
                     out.append(self.expect(self._shown.get(item.id, item), f"{tool} succeeds",
                                            check=check or _UNJUDGED, tool=tool, _auto=True))
@@ -956,37 +1055,65 @@ class Episode:
                 self._in_flight.update(exp.id for exp in out if not exp.auto)
             return out
 
+    def _judge_by(self, exps: list[Expectation], check: Any) -> list[Expectation]:
+        """These predictions, judged by ``check`` unless they came with a check of their own."""
+        check = as_check(check)
+        if check is None:
+            return exps
+        with self._lock:
+            for e in exps:
+                if e.id in self._expectations and (e.check is None or e.check is _UNJUDGED):
+                    self._expectations[e.id] = replace(e, check=check)
+            return [self._expectations.get(e.id, e) for e in exps]
+
+    def _take_over(self, tool: str) -> list[Expectation]:
+        """What a framework callback bound for the call of ``tool`` running in this context. The caller
+        records the outcome instead."""
+        with self._lock:
+            waiting = [c for c in self._claims.get(tool, ()) if not c.taken]
+            if not waiting:
+                return []
+            here = CLAIM.get()  # not set when the framework ran the callback in a context of its own
+            claim = next((c for c in waiting if c is here), waiting[0])
+            claim.taken = True
+            return claim.expectations
+
     def _release_bindings(self, exps: list[Expectation]) -> None:
         with self._lock:
             self._in_flight.difference_update(exp.id for exp in exps)
 
     # A framework callback that records a tool's outcome itself (LangChain's handler) claims the
     # tool for the duration of the call, so a @mem.wrap inside the same tool doesn't record it again.
-    def _claim_tool(self, tool: str) -> None:
+    def _claim_tool(self, claim: Claim) -> None:
         with self._lock:
-            self._claims[tool] += 1
+            self._claims.setdefault(claim.tool, []).append(claim)
 
-    def _release_tool(self, tool: str) -> None:
+    def _release_tool(self, claim: Claim) -> bool:
+        """The call has ended. Returns whether the wrapped tool took it over, and so has recorded it."""
         with self._lock:
-            self._claims[tool] -= 1
-            if self._claims[tool] <= 0:
-                del self._claims[tool]
+            left = [c for c in self._claims.get(claim.tool, ()) if c is not claim]
+            if left:
+                self._claims[claim.tool] = left
+            else:
+                self._claims.pop(claim.tool, None)
+            taken, claim.taken = claim.taken, True
+            return taken
 
     def _tool_claimed(self, tool: str) -> bool:
         with self._lock:
-            return self._claims.get(tool, 0) > 0
+            return bool(self._claims.get(tool))
 
     def _observe_quietly(self, exps: list[Expectation], **kwargs: Any) -> list[Observation]:
-        out = []
+        taken = []
         try:
             for exp in exps:
                 try:
-                    out.append(self.observe(exp, **kwargs))
+                    taken.append(self._take(exp, **kwargs))
                 except Exception:  # instrumentation must never break the tool call
-                    log.exception("relock failed to observe a tool outcome")
+                    self.memory._log_failure("relock failed to observe a tool outcome")
+            return self._decide(taken, quiet=True)
         finally:
             self._release_bindings(exps)
-        return out
 
     def close(self) -> dict[str, Any]:
         """Re-lock. Optionally reconsolidates first (``rewrite_on="close"``). Idempotent."""
@@ -1032,6 +1159,14 @@ def _channel(tool: str | None, data: dict[str, Any]) -> tuple[str, str | None]:
     about what the linter rejected."""
     verifier = data.get("verifier")
     return ("verifier", str(verifier)) if verifier else ("tool", tool)
+
+
+_RAISED = "rewriter raised"
+
+
+def _by_agent(item: Item) -> bool:
+    """Whether an agent wrote this item: it may have been corrected since, but not all of it."""
+    return item.author == "agent" or item.meta.get("origin") == "agent"
 
 
 def _heard_on(e: dict[str, Any], channel: tuple[str, str | None]) -> bool:

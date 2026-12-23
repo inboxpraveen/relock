@@ -101,7 +101,7 @@ class Service:
             ep.close()
             log.info("re-locked idle episode %s", ep.id)
         except Exception:  # pragma: no cover - closing must never break a request
-            log.exception("failed to close idle episode %s", ep.id)
+            ep.memory._log_failure("failed to close idle episode %s", ep.id)
 
     def start_sweeper(self) -> None:
         """Re-lock idle episodes in the background, even ones no request touches again."""
@@ -626,7 +626,7 @@ def make_handler(svc: Service, token: str | None) -> type[BaseHTTPRequestHandler
                 except (RelockError, ValueError, TypeError) as e:
                     return self._error(400, "bad_request", _message(e))
                 except Exception:
-                    log.exception("unhandled error on %s %s", method, path.path)
+                    svc.memory._log_failure("unhandled error on %s %s", method, path.path)
                     return self._error(500, "internal", "internal server error")
                 status, payload = out if isinstance(out, tuple) else (200, out)
                 return self._send(status, payload)
@@ -732,10 +732,10 @@ def _warm(memory: Memory) -> None:
 
 def serve(db: str | None = None, *, host: str = "127.0.0.1", port: int = 8765, token: str | None = None,
           rewriter: Any = None, idle_timeout: float | None = 1800.0, k: int = 3,
-          policy: WritePolicy | None = None, embed: Any = None) -> None:
+          policy: WritePolicy | None = None, embed: Any = None, redact: Any = None) -> None:
     if not logging.getLogger().handlers:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    memory = Memory(db, rewriter=rewriter, policy=policy, embed=embed)
+    memory = Memory(db, rewriter=rewriter, policy=policy, embed=embed, redact=redact)
     server, svc = make_server(memory, host, port, token=token, idle_timeout=idle_timeout, k=k)
     # In the background, so health checks are answered at once; a recall that comes first waits for it.
     threading.Thread(target=_warm, args=(memory,), name="relock-warm", daemon=True).start()

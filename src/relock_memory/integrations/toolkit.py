@@ -289,6 +289,7 @@ class Toolkit:
             steps = clauses if isinstance(clauses, str) else _texts("clauses", clauses, required=True)
             key = _text("key", key)
             tools = _texts("tools", tools)
+            title, steps = self.memory._redacted(title), self.memory._redacted(steps)
             item = self.memory.add(title, steps, key=key or None, tools=tools or (),
                                    meta={"origin": "agent"}, author="agent")
         except (RelockError, ValueError) as e:

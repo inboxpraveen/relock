@@ -15,7 +15,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, runtime_checkable
 
 from ._util import truncate
@@ -99,9 +99,11 @@ class HintRewriter:
         corrections = [e for e in request.evidence if e.correction]
         if not corrections:
             return None
-        authoritative = [e for e in corrections if e.authoritative]
-        if authoritative:
-            chosen = authoritative[-1].correction or ""
+        stated = list(dict.fromkeys((e.correction or "").strip() for e in corrections if e.authoritative))
+        if len(stated) > 1:
+            return self._apply_all(request, stated)
+        if stated:
+            chosen = stated[0]
         else:
             counts = Counter(e.correction for e in corrections)
             best = max(counts.values())
@@ -130,6 +132,23 @@ class HintRewriter:
             return Proposal([Op("replace", id=target.id, text=chosen)],
                             f"replace {target.id} with trusted correction", self.name)
         return Proposal([Op("add", text=chosen)], "no similar clause; adding correction", self.name)
+
+    def _apply_all(self, request: RewriteRequest, stated: list[str]) -> Proposal | None:
+        """Several things a person said, oldest first. Each is applied, except that a later one takes
+        the place of an earlier one that says much the same."""
+        ops: list[Op] = []
+        for text in stated:
+            told = tuple(e for e in request.evidence if e.authoritative and (e.correction or "").strip() == text)
+            one = self.propose(replace(request, evidence=told))
+            if one is None:  # memory says it already, or it is too long to be a clause
+                continue
+            op, words = one.ops[0], set(tokenize(text))
+            ops = [o for o in ops if _overlap(set(tokenize(o.text or "")), words) < 0.5]
+            if op.op == "replace" and any(o.id == op.id for o in ops):
+                op = Op("add", text=text)
+            ops.append(op)
+        ops = ops[-request.max_ops:]
+        return Proposal(ops, f"apply {len(ops)} trusted corrections", self.name) if ops else None
 
     def _fits_another(self, request: RewriteRequest, chosen: str, words: set[str], here: float) -> bool:
         """Whether the correction belongs to another item the same calls were attributed to."""
@@ -245,19 +264,25 @@ def _blame_prompt(request: RewriteRequest) -> str:
 
 def _blamed(reply: dict[str, Any], ops: list[Op]) -> list[Op]:
     """The one edit that fits the cause the model named. A reply that names none is taken as it is."""
-    cause = reply.get("cause")
-    if cause is None:
+    cause = _cause(reply)
+    if not cause:
         return ops
     if cause == "clause":
         fits = [o for o in ops if o.op == "replace" and o.id == _clause_ref(reply.get("clause"))]
     elif cause == "missing":
         fits = [o for o in ops if o.op == "add"]
-    else:
+    elif cause == "call":
         return []
+    else:
+        raise DeltaError(f'"cause" must be "clause", "missing" or "call", not {cause!r}')
     if ops and not fits:
         raise DeltaError(f"cause is {cause!r}, but no op fits it: \"clause\" needs a replace of that clause, "
                          "\"missing\" needs an add")
     return fits[:1]
+
+
+def _cause(reply: dict[str, Any]) -> str:
+    return str(reply.get("cause") or "").strip().lower()
 
 
 def _task_lines(request: RewriteRequest) -> str:
@@ -404,7 +429,7 @@ class LLMRewriter:
                 data: Any = extract_json(raw, prefer_key="ops")
                 if isinstance(data, list):
                     data = {"ops": data}
-                if not isinstance(data, dict) or not ("ops" in data or data.get("cause") == "call"):
+                if not isinstance(data, dict) or not ("ops" in data or _cause(data) == "call"):
                     raise DeltaError("reply must be a JSON object with an 'ops' list")
                 found = data.get("ops")
                 ops = parse_ops([found] if isinstance(found, dict) else (found or []))

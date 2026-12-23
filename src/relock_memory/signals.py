@@ -95,14 +95,13 @@ class Signal:
     ) -> Signal:
         """A failure raised or returned by tool code you control."""
         if isinstance(error, BaseException):
+            error = _only(error)
             cls_ = ErrorClass(error_class) if error_class else classify_exception(error)
-            message = f"{type(error).__name__}: {error}"
-            stderr = _stderr(error)
-            if stderr:  # "returned non-zero exit status 1" alone tells a rewriter nothing
-                message = f"{message}\n{stderr[-1000:]}"
-            correction = correction or getattr(error, "correction", None)
+            message = _described(error)
+            told = [error, *_members(error)]
+            correction = correction or next((c for e in told if (c := getattr(e, "correction", None))), None)
             # ToolError(detail_trusted=False): the tool says its own text echoes outside content.
-            detail_trusted = detail_trusted and getattr(error, "detail_trusted", True) is not False
+            detail_trusted = detail_trusted and all(getattr(e, "detail_trusted", True) is not False for e in told)
             data.setdefault("exception_type", type(error).__name__)
         else:
             cls_ = ErrorClass(error_class) if error_class else classify_message(str(error))
@@ -289,6 +288,7 @@ _TRANSIENT_NAME_HINTS = (
     "temporar", "connecterror", "connectionerror", "connectionreset", "remotedisconnected",
     "brokenpipe", "overloaded", "unavailable", "deadlineexceeded", "retry",
 )
+_NOT_RETRYABLE = re.compile(r"(?:non|not|un)_?retr(?:y|iable)\w*")  # NonRetryableError is the opposite of a hint
 _PROGRAMMATIC_NAME_HINTS = (
     "validation", "invalid", "badrequest", "notfound", "schema", "unprocessable", "typeerror",
     "valueerror", "keyerror", "parse", "decode", "missing", "unsupported", "forbidden",
@@ -312,7 +312,9 @@ _EXCEPTION_NAME = re.compile(r"^(?:[\w.]+\.)?(\w*(?:Error|Exception|Timeout|Expi
 _QUOTED_CODE = re.compile(
     r"^[ >]*\d+ \|.*$"  # a compiler's or test runner's listing: "502 |   self.pos = offset;"
     r"|`[^`\n]{1,80}`|(?<=\w )(?P<q>['\"])-{0,2}[\w.:-]{1,60}(?P=q)"  # function `throttle`, option '--timeout' (not JSON values)
+    r"|['\"][\w.-]{1,60}['\"](?= (?:must|should|is|was|does|cannot|can't)\b)"  # 'timeout' is a required property
     r"|\b(?:argument|parameter|option|field|property|key|setting)s?\b[ :=]*[`'\"]?-{0,2}\w*time_?out\w*"
+    r"|(?<![\w-])--[a-z][\w-]*"  # a command's flag: --timeout
     r"|[\w.@-]*[/\\][\w./\\@-]*\w|\b[\w-]+\.(?:[cm]?[jt]sx?|py|rs|go|java|kt|rb|php|cs|cpp|c|h|sql|sh|ya?ml|json|toml)\b",
     re.IGNORECASE | re.MULTILINE)
 # A status code right at the start counts only if a reason, JSON or nothing follows: not "500 passed, 1 failed".
@@ -320,21 +322,32 @@ _THEN = r"(?=\s*(?:\Z|\n|[\[{<]|: |(?-i:[A-Z][A-Z_]{3,}\b)))"
 _STATUS = r"(?:\b(?:http|http ?error|status|status[ _]?code|error code)(?: code)?[\"' :=(]*|\bhttp/\d(?:\.\d)? |[\"']code[\"']: ?)"
 _OUTAGE_CODES, _CALL_CODES = r"(?:408|425|429|5\d\d)\b", r"4\d\d\b"  # outages are tried first
 _TRANSIENT_MESSAGE = re.compile(
-    r"\btimed[ -]?out\b|\btime[ -]?outs?\b(?! (?:must|should|argument|parameter|value|option)\b)"
-    r"|\brate[ -]?limit|\brate exceeded\b|\btoo many (?:requests|connections|clients)\b|\bthrottl|\boverloaded\b"
-    r"|\b(?:temporarily|service|currently) una(?:vailable|ble)\b|\btemporary (?:failure|error|issue|problem|outage)\b"
+    r"\btimed[ -]?out\b|\brate[ -]?limit|\brate exceeded\b|\btoo many (?:requests|connections|clients)\b|\bthrottl|\boverloaded\b"
+    r"|\b(?:temporarily|service|currently) una(?:vailable|ble)\b|\b(?:temporarily|currently) (?:down|offline)\b"
+    r"|\b(?:under|for) (?:scheduled |planned )?maintenance\b|\btemporary (?:failure|error|issue|problem|outage)\b"
     r"|\btry again (?:later|in|shortly)\b|\b(?:bad gateway|gateway time-?out|internal server error|internalerror)\b"
     r"|\bconnection (?:was |is |has been )?(?:reset|refused|aborted|closed|lost|terminated|timed)\b|\blost connection\b"
     r"|\bconnection to [^\n]{1,80} was refused\b|\bfailed to establish a new connection\b|\bupstream connect error\b"
-    r"|\bsocket hang up\b|\bfetch failed\b|\bclosed the connection\b|\bhas gone away\b|\bname resolution\b"
+    r"|\bsocket hang up\b|\bfetch failed\b|\bclosed (?:the )?connection\b|\bhas gone away\b|\bname resolution\b"
+    r"|\bserver disconnected\b|\bconnection error\b|\b(?:couldn't|could not|unable to|failed to) connect\b"
+    r"|\b(?:couldn't|could not|failed to) resolve host\b|\bno such host\b"
     r"|\bgetaddrinfo\b|\bno route to host\b|\bnetwork is unreachable\b|\bdeadline[ _]?exceeded\b"
     r"|\bmax retries exceeded\b|\bUNEXPECTED_EOF_WHILE_READING\b"
     r"|\bdatabase (?:table )?is locked\b|\bdatabase system is (?:starting up|shutting down)\b"
     r"|\bdeadlock (?:detected|found)\b|\bcould not (?:serialize access|obtain lock)\b"
     r"|\b(?:ECONN(?:RESET|REFUSED|ABORTED)|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|EHOSTUNREACH|ENETUNREACH)\b"
-    r"|(?-i:\b(?:UNAVAILABLE|RESOURCE_EXHAUSTED|\w+_UNREACHABLE)\b)|\bcode = unavailable\b"
+    r"|(?-i:\b(?:UNAVAILABLE|RESOURCE_EXHAUSTED|\w+_UNREACHABLE"
+    r"|ERR_(?:CONNECTION_\w+|NAME_NOT_RESOLVED|TIMED_OUT|NETWORK_\w+|INTERNET_DISCONNECTED))\b)"
+    r"|\bcode = unavailable\b|\b5\d\d server error\b"
     r"|\((?:serviceunavailable|slowdown|requestlimitexceeded)\)"
     rf"|{_STATUS}{_OUTAGE_CODES}|(?:\A\W{{0,3}}|\berror:? ){_OUTAGE_CODES}{_THEN}",
+    re.IGNORECASE)
+# "Timeout" by itself: an outage, unless the message says outright that the call was refused. Then it
+# names the setting that was wrong, as in "HTTP 400: invalid value for timeout".
+_TIMEOUT_WORD = re.compile(r"\btime[ -]?outs?\b(?! (?:must|should|argument|parameter|value|option)\b)", re.IGNORECASE)
+_REFUSED = re.compile(
+    rf"{_STATUS}{_CALL_CODES}|(?:\A\W{{0,3}}|\berror:? ){_CALL_CODES}{_THEN}|\bvalidation[ _]?errors?\b"
+    r"|\b(?:invalid|unknown|unrecognized|unrecognised|unexpected) (?:value|flag|option|argument|parameter|field)\b",
     re.IGNORECASE)
 _PROGRAMMATIC_MESSAGE = re.compile(
     rf"{_STATUS}{_CALL_CODES}|(?:\A\W{{0,3}}|\berror:? ){_CALL_CODES}{_THEN}"
@@ -348,7 +361,7 @@ _PROGRAMMATIC_MESSAGE = re.compile(
     r"|\b(?:column|relation|table|function|schema|field|operator|template|key|user|path|property)\b[^\n]{0,120}"
     r"\bdoes(?: not|n't) exist\b"
     r"|\bvalidation[ _]?errors?\b|\bmissing \d* ?required\b|\b(?:field|fields|header|parameter|argument|property)\b"
-    r"[^\n]{0,60}\b(?:is|are) (?:required|missing)\b|\bfield required\b|\brequired (?:field|fields|header|parameter)\b"
+    r"[^\n]{0,60}\b(?:is|are) (?:required|missing)\b|\bfield required\b|\brequired (?:field|fields|header|parameter|property|argument|key)\b"
     r"|\bis not (?:a )?(?:valid|supported|allowed|permitted|recognized|recognised|included in|one of|defined|function)\b"
     r"|\bnot a valid\b|\bis invalid\b|\binvalid (?:\w+ )?(?:value|argument|parameter|request|type|format|integer|number"
     r"|date|input|option|choice|token|syntax|json|identifier|name|field|attribute|tag|command|email|url)\b"
@@ -363,6 +376,7 @@ _PROGRAMMATIC_MESSAGE = re.compile(
 _CODE_ERRORS = ("syntaxerror", "nameerror", "referenceerror", "attributeerror", "keyerror", "indexerror", "typeerror",
                 "importerror", "modulenotfounderror", "indentationerror", "valueerror", "notimplementederror")
 _JUDGED = 2000
+_UNBROKEN = re.compile(r"([\w./\\@+=-]{100})[\w./\\@+=-]{100,}")  # base64, a hash, a minified line: nothing to read there
 
 
 def classify_message(message: str) -> ErrorClass:
@@ -370,20 +384,55 @@ def classify_message(message: str) -> ErrorClass:
     wording, then a clear contract violation (an HTTP 4xx, a SQL error, a validation error), else unknown."""
     if len(message) > 2 * _JUDGED:  # what went wrong is said at one of the ends
         message = f"{message[:_JUDGED]}\n{message[-_JUDGED:]}"
+    message = _UNBROKEN.sub(r"\1", message)
     named = next(reversed(list(_EXCEPTION_NAME.finditer(message))), None)  # the last is what was finally raised
     name = named.group(1).lower() if named else ""
     if named and _TRACEBACK in message:  # the frames before it quote code
         message = message[named.start():]
-    if any(h in name for h in _TRANSIENT_NAME_HINTS) or "fetch failed" in message:
+    if _transient_name(name) or "fetch failed" in message:
         return ErrorClass.TRANSIENT
     if name in _CODE_ERRORS:
         return ErrorClass.PROGRAMMATIC
     said = _QUOTED_CODE.sub(" ", message)
-    if _TRANSIENT_MESSAGE.search(said):
+    if _TRANSIENT_MESSAGE.search(said) or (_TIMEOUT_WORD.search(said) and not _REFUSED.search(message)):
         return ErrorClass.TRANSIENT
     if any(h in name for h in _PROGRAMMATIC_NAME_HINTS) or _PROGRAMMATIC_MESSAGE.search(message):
         return ErrorClass.PROGRAMMATIC
     return ErrorClass.UNKNOWN
+
+
+def _transient_name(name: str) -> bool:
+    return any(h in _NOT_RETRYABLE.sub("", name) for h in _TRANSIENT_NAME_HINTS)
+
+
+def _members(exc: BaseException) -> list[BaseException]:
+    """The errors in an exception group, such as those of an ``asyncio.TaskGroup``."""
+    found = getattr(exc, "exceptions", None)
+    return [e for e in found if isinstance(e, BaseException)] if isinstance(found, (tuple, list)) else []
+
+
+def _only(exc: BaseException) -> BaseException:
+    """The error itself, if all that is wrong is a group with one error in it."""
+    for _ in range(8):
+        inner = _members(exc)
+        if len(inner) != 1:
+            break
+        exc = inner[0]
+    return exc
+
+
+def _described(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}"
+    stderr = _stderr(exc)
+    if stderr:  # "returned non-zero exit status 1" alone tells a rewriter nothing
+        tail = stderr[-1000:]
+        if len(stderr) > 1000:  # cut between words: `redact` wouldn't recognise half a secret
+            tail = tail.partition(" ")[2] if " " in tail else ""
+            tail = tail or stderr[-1000:].partition("\n")[2]
+        text = f"{text}\n{tail}"
+    for e in _members(exc)[:3]:  # "2 sub-exceptions" says nothing either
+        text += f"\n{type(e).__name__}: {e}"
+    return text
 
 
 def _stderr(exc: BaseException) -> str:
@@ -455,19 +504,28 @@ def classify_exception(exc: BaseException) -> ErrorClass:
 
     Precedence: an explicit ``relock_error_class`` attribute, HTTP-style status codes, SQLSTATE
     codes, a transient cause (``raise ToolFailed(...) from TimeoutError``), built-in exception
-    types, name heuristics, any other cause, then the wording of the message.
+    types, name heuristics, the wording of the message, then any other cause. A group of
+    exceptions is what its members are: an outage if any of them is one.
     """
+    exc = _only(exc)
     stated = _stated_class(exc)
     if stated is not None:
         return stated
+    members = [classify_exception(e) for e in _members(exc)[:50] if not is_control_flow(e)]
+    if members:
+        return next((c for c in (ErrorClass.TRANSIENT, ErrorClass.PROGRAMMATIC, ErrorClass.SEMANTIC) if c in members),
+                    ErrorClass.UNKNOWN)
     causes = [_stated_class(c) or _class_by_type(c) or classify_message(str(c)) for c in _causes(exc)]
     if ErrorClass.TRANSIENT in causes:  # a timeout stays a timeout, whatever it was wrapped in
         return ErrorClass.TRANSIENT
     by_type = _class_by_type(exc)
     if by_type is not None:
         return by_type
-    known = next((c for c in causes if c is not ErrorClass.UNKNOWN), None)
-    return known or classify_message(f"{exc}\n{_stderr(exc)}")
+    # Its own words come before what it was raised from: "HTTP 502: <html>" from a JSONDecodeError is an outage.
+    said = classify_message(f"{exc}\n{_stderr(exc)}")
+    if said is not ErrorClass.UNKNOWN:
+        return said
+    return next((c for c in causes if c is not ErrorClass.UNKNOWN), ErrorClass.UNKNOWN)
 
 
 def _stated_class(exc: BaseException) -> ErrorClass | None:
@@ -501,7 +559,7 @@ def _class_by_type(exc: BaseException) -> ErrorClass | None:
         return ErrorClass.PROGRAMMATIC
 
     names = "".join(c.__name__.lower() for c in type(exc).__mro__)
-    if any(h in names for h in _TRANSIENT_NAME_HINTS):
+    if _transient_name(names):
         return ErrorClass.TRANSIENT
     if any(h in names for h in _PROGRAMMATIC_NAME_HINTS):
         return ErrorClass.PROGRAMMATIC

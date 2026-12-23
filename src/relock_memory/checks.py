@@ -7,6 +7,7 @@ They carry a ``spec`` so the ledger can record which check was used.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -49,6 +50,9 @@ _ERROR_TEXT = re.compile(r"\s*(?:error|exception|failed|failure)\b\s*[:(-]|\s*tr
 _ERROR_STATUS = frozenset({"error", "failed", "failure"})
 
 
+_ERROR_SHOWN = 2000  # cut further only after `redact`, which wouldn't recognise half a secret
+
+
 def returned_error(result: Any) -> tuple[str, bool] | None:
     """The error a tool *returned* instead of raising, if its result looks like one.
 
@@ -59,7 +63,15 @@ def returned_error(result: Any) -> tuple[str, bool] | None:
     if result is None or isinstance(result, (bool, int, float, bytes, list, tuple, set)):
         return None
     if isinstance(result, str):
-        return (short_repr(result, 400), False) if _ERROR_TEXT.match(result) else None
+        if _ERROR_TEXT.match(result):
+            return short_repr(result, _ERROR_SHOWN), False
+        text = result.strip()  # some frameworks hand on a structured result as its JSON text
+        if not (text.startswith("{") and text.endswith("}") and len(text) <= 20_000):
+            return None
+        try:
+            result = json.loads(text)
+        except (ValueError, RecursionError):
+            return None
     is_dict = isinstance(result, dict)
     try:
         flags = [result.get(k) if is_dict else getattr(result, k, None) for k in ("isError", "is_error")]
@@ -67,16 +79,16 @@ def returned_error(result: Any) -> tuple[str, bool] | None:
         return None
     if any(f is True for f in flags):
         content = result.get("content", result) if is_dict else getattr(result, "content", result)
-        return short_repr(content, 400), True
+        return short_repr(content, _ERROR_SHOWN), True
     if not is_dict:
         return None
     for key in ("error", "errors"):
         if result.get(key):
-            return short_repr(result[key], 400), False
+            return short_repr(result[key], _ERROR_SHOWN), False
     status = result.get("status")
     if (result.get("ok") is False or result.get("success") is False
             or (isinstance(status, str) and status.lower() in _ERROR_STATUS)):
-        return short_repr(result.get("message") or result, 400), False
+        return short_repr(result.get("message") or result, _ERROR_SHOWN), False
     return None
 
 

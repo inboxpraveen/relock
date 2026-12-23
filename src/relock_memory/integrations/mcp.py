@@ -28,6 +28,7 @@ import shlex
 import shutil
 import signal as _signal
 import subprocess
+import time
 from typing import Any, Literal
 
 from ..memory import Memory
@@ -160,7 +161,8 @@ def workspace_state(cwd: str | None = None) -> str | None:
     """Fingerprint of the files in a git work tree, or ``None`` when that can't be told.
 
     It answers one question: when a check fails and later passes in the same task, did somebody
-    change the code in between, or is the check flaky?
+    change the code in between, or is the check flaky? Changes to ignored files are not seen. With a
+    nested repository, a dirty submodule or thousands of untracked files the answer is ``None``.
     """
     git = shutil.which("git")
     if git is None:
@@ -176,9 +178,17 @@ def workspace_state(cwd: str | None = None) -> str | None:
         return None
     top = out[0].decode("utf-8", "surrogateescape").splitlines()[0]
     digest = hashlib.sha256(b"\0".join(out))
-    for entry in out[1].split(b"\0"):
+    entries = out[1].split(b"\0")
+    if len(entries) > 5000:
+        return None
+    deadline = time.monotonic() + 2.0
+    for entry in entries:
+        if entry.endswith(b"/") or time.monotonic() > deadline:  # a repository of its own: what changed isn't listed
+            return None
         path = os.path.join(top, entry[3:].decode("utf-8", "surrogateescape"))
         try:
+            if entry and os.path.isdir(path):  # a submodule
+                return None
             stat = os.stat(path)
             if stat.st_size > 1 << 20:
                 digest.update(f"{stat.st_size} {stat.st_mtime_ns}".encode())
@@ -316,6 +326,7 @@ def serve(
     rewriter: Any = None,
     policy: WritePolicy | None = None,
     embed: Any = None,
+    redact: Any = None,
     trust_verifier_output: bool = True,
     **kwargs: Any,
 ) -> None:
@@ -323,7 +334,7 @@ def serve(
         log.warning("relock MCP over %s: this server holds one episode at a time, shared by every client "
                     "that connects, so one client's relock_begin takes over another's episode. Serve a "
                     "single client (run one server per agent).", transport)
-    memory = Memory(db, rewriter=rewriter, policy=policy, embed=embed)
+    memory = Memory(db, rewriter=rewriter, policy=policy, embed=embed, redact=redact)
     server = build_server(memory, trust_verifier_output=trust_verifier_output, **kwargs)
     try:
         server.run(transport=transport)

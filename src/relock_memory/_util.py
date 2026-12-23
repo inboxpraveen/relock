@@ -187,12 +187,15 @@ Call = tuple[str, bool]
 """Digest of a tool call's arguments, and whether two different digests mean different calls."""
 
 
-def call_key(args: Any) -> Call | None:
+def call_key(args: Any, *, plain: bool = False) -> Call | None:
     """Identify a tool call by its arguments, so that a retry of the same call can be told from a
-    changed one. The arguments themselves are never kept. ``None`` when they can't be read."""
+    changed one. The arguments themselves are never kept. ``None`` when they can't be read, or with
+    ``plain`` when they hold anything but plain data."""
     try:
-        text = json.dumps(args, sort_keys=True, default=repr)
+        text = json.dumps(args, sort_keys=True, default=None if plain else repr)
     except Exception:  # mixed key types, a cycle, a repr that raises
+        if plain:
+            return None
         try:
             text = repr(args)
         except Exception:

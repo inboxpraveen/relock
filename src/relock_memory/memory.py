@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
 import contextvars
 import datetime as _dt
 import functools
@@ -11,14 +12,23 @@ import inspect
 import logging
 import os
 import re
+import sys
 import threading
 import weakref
-from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, TypeVar
 
-from ._util import Call, call_key, new_id, now, parse_age, truncate
+from ._util import Call, call_key, dumps, loads, new_id, now, parse_age, truncate
 from .checks import as_check, succeeds
 from .delta import DeltaError, Op, apply, parse_ops, validate
 from .delta import diff as clause_diff
@@ -65,6 +75,9 @@ slow transactions; re-reading an unchanged item is harmless."""
 
 _ITEM_FIELDS = frozenset({"title", "clauses", "key", "kind", "tags", "tools", "meta", "author"})
 
+_OWN_KEYS = frozenset({"_relock_task_source", "correction_by", "detail_trusted"})
+"""What relock itself notes in an episode's metadata and a signal's data: ``redact`` leaves it alone."""
+
 _BULLET = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 
 
@@ -101,17 +114,30 @@ def _tool_name(fn: Callable[..., Any]) -> str:
     return name
 
 
-def _call_of(signature: inspect.Signature | None, args: Any, kwargs: Any) -> Call | None:
+def _still_to_come(result: Any) -> bool:
+    """Whether a function returned at once with something that has yet to run."""
+    return (inspect.isawaitable(result) or inspect.isgenerator(result) or inspect.isasyncgen(result)
+            or isinstance(result, Future))
+
+
+def _runs_here(future: Any) -> bool:
+    try:
+        return future.get_loop() is asyncio.get_running_loop()
+    except RuntimeError:  # no loop is running in this thread
+        return False
+
+
+def _call_of(signature: inspect.Signature | None, args: Any, kwargs: Any, *, plain: bool = False) -> Call | None:
     """Identify a call by its arguments, whether they were passed by position, name or default."""
     given: Any = (args, kwargs)
     if signature is not None:
         try:
             bound = signature.bind(*args, **kwargs)
         except TypeError:  # the call itself was wrong
-            return call_key(given)
+            return call_key(given, plain=plain)
         bound.apply_defaults()
         given = {k: v for k, v in bound.arguments.items() if k not in ("self", "cls")}
-    return call_key(given)
+    return call_key(given, plain=plain)
 
 
 def _clauses(value: str | Iterable[str]) -> list[str]:
@@ -219,7 +245,8 @@ class Memory:
         self._returned_warned: set[str] = set()
         self._stuck_warned: set[tuple[str, int]] = set()
         self._rewriting: set[tuple[str, int]] = set()  # (item id, version) a fix is being written for
-        self._threads: tuple[int, ThreadPoolExecutor] | None = None  # (pid, pool) for async callers
+        # (pid, for quick work, for work that may wait for a model), for async callers
+        self._threads: tuple[int, ThreadPoolExecutor, ThreadPoolExecutor] | None = None
         self._wrappers: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()  # functions wrap() returned
         self._hook_failures = 0
         self._snapshot: tuple[int, Snapshot] | None = None  # (revision, active items by id)
@@ -245,7 +272,8 @@ class Memory:
         with self._open_lock:
             threads, self._threads = self._threads, None
         if threads is not None and threads[0] == os.getpid():
-            threads[1].shutdown(wait=False)
+            for pool in threads[1:]:
+                pool.shutdown(wait=False)
         self.store.close()
 
     # ------------------------------------------------------------------ internals
@@ -267,26 +295,40 @@ class Memory:
                                 exc_info=True)
 
     def _redacted(self, value: Any) -> Any:
-        """``value`` with ``redact`` applied to every string in it."""
+        """``value`` with ``redact`` applied to every string in it, as it would be stored."""
         if self.redact is None or value is None:
             return value
+        if not isinstance(value, str):  # other objects become the text they'd be stored as first
+            return self._redacted_json(loads(dumps(value)))
+        return self._redacted_json(value)
+
+    def _redacted_json(self, value: Any) -> Any:
         if isinstance(value, str):
             try:
-                return str(self.redact(value))
+                return str(self.redact(value))  # type: ignore[misc]
             except Exception as e:  # losing the text is better than storing what should be hidden
                 log.warning("relock: redact raised %s; the text was dropped", type(e).__name__)
                 return "(dropped: redact failed)"
-        if isinstance(value, dict):
-            return {k: self._redacted(v) for k, v in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [self._redacted(v) for v in value]
+        if isinstance(value, dict):  # relock's own entries keep their meaning
+            return {k if k in _OWN_KEYS else self._redacted_json(k): v if k in _OWN_KEYS else self._redacted_json(v)
+                    for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._redacted_json(v) for v in value]
         return value
+
+    def _log_failure(self, message: str, *args: Any, level: int = logging.ERROR) -> None:
+        """Log the exception being handled. Its traceback can quote what ``redact`` is there to hide."""
+        if self.redact is None:
+            log.log(level, message, *args, exc_info=True)
+        else:
+            kind = getattr(sys.exc_info()[0], "__name__", "error")
+            log.log(level, message + " (%s; no traceback, since redact is set)", *args, kind)
 
     def _redacted_signal(self, signal: Signal) -> Signal:
         if self.redact is None:
             return signal
         return signal.with_(message=self._redacted(signal.message), correction=self._redacted(signal.correction),
-                            data=self._redacted(signal.data))
+                            data=self._redacted(signal.data), principal=self._redacted(signal.principal))
 
     def _claim_rewrite(self, claim: tuple[str, int]) -> bool:
         with self._open_lock:
@@ -305,14 +347,23 @@ class Memory:
         The threads are relock's own: one waiting for a model must not use up the loop's default
         executor. Outside asyncio (trio, say) the call simply runs in place.
         """
+        return await self._run_in(1, fn, *args, **kwargs)
+
+    async def _in_waiting_thread(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """:meth:`_in_thread` for what can end in a rewrite. It has threads of its own, so that a recall or
+        the start of another tool never waits behind calls to a model."""
+        return await self._run_in(2, fn, *args, **kwargs)
+
+    async def _run_in(self, which: int, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return fn(*args, **kwargs)
         with self._open_lock:
             if self._threads is None or self._threads[0] != os.getpid():  # threads don't survive a fork
-                self._threads = (os.getpid(), ThreadPoolExecutor(32, thread_name_prefix="relock"))
-            pool = self._threads[1]
+                self._threads = (os.getpid(), ThreadPoolExecutor(16, thread_name_prefix="relock"),
+                                 ThreadPoolExecutor(64, thread_name_prefix="relock-write"))
+            pool = self._threads[which]
         call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
         return await loop.run_in_executor(pool, call)
 
@@ -547,7 +598,7 @@ class Memory:
 
     def search(self, query: str, k: int = 5) -> list[Hit]:
         """Read-only retrieval. Unlike :meth:`Episode.recall` it does not unlock anything."""
-        return self._ranked_hits(query, k)
+        return self._ranked_hits(self._redacted(query), k)
 
     def warm(self) -> int:
         """Load the active items and build the search index now, and return how many there are.
@@ -573,6 +624,16 @@ class Memory:
         reports more than another's. Keyword arguments other than ``policy`` are stored as metadata.
         """
         return Episode(self, task, meta, policy=policy)
+
+    @contextlib.asynccontextmanager
+    async def aepisode(self, task: str = "", *, policy: WritePolicy | None = None, **meta: Any) -> AsyncIterator[Episode]:
+        """:meth:`episode` for async code: ``async with mem.aepisode("nightly sync") as ep:``.
+
+        ``async with mem.episode(...)`` works too, but opening it makes one short write to the database on
+        the event loop.
+        """
+        async with await self._in_thread(Episode, self, task, meta, policy=policy) as ep:
+            yield ep
 
     def current_episode(self) -> Episode | None:
         """The episode active in the current thread or asyncio task, if any.
@@ -908,7 +969,8 @@ class Memory:
                 memory._note_unbound(tool)
                 return None, []
             if ep._tool_claimed(tool):  # a framework callback (e.g. LangChain's) records this call
-                return None, []
+                exps = ep._take_over(tool) if judge is not None else []
+                return (ep, ep._judge_by(exps, judge)) if exps else (None, [])
             try:
                 return ep, ep._bind_tool(tool, refs, check=judge)
             except Exception as e:  # instrumentation must never break the tool call
@@ -939,29 +1001,135 @@ class Memory:
                 raise
             return bound[0]
 
-        async def settle(pending: Any, ep: Episode, exps: list[Any], args: Any, kwargs: Any) -> Any:
-            """Await what an async tool behind a plain function returned, and record how that ends."""
+        def identify(args: Any, kwargs: Any) -> Callable[[], Call | None]:
+            """The call's arguments as a digest, taken before the tool runs, since it may change them.
+            Arguments that aren't plain data are only read if it is needed: their repr can be slow."""
+            key = _call_of(signature, args, kwargs, plain=True)
+            return (lambda: key) if key is not None else (lambda: _call_of(signature, args, kwargs))
+
+        def finish(ep: Episode, exps: list[Any], call: Callable[[], Call | None], **outcome: Any) -> None:
+            if is_control_flow(outcome.get("error")):  # leave interrupted predictions available for a retry
+                ep._release_bindings(exps)
+            else:
+                ep._observe_quietly(exps, _call=call, **outcome)
+
+        async def afinish(ep: Episode, exps: list[Any], call: Callable[[], Call | None], **outcome: Any) -> None:
+            started = threading.Event()
+
+            def work() -> None:
+                started.set()
+                finish(ep, exps, call, **outcome)
+
             try:
-                result = await pending
+                await memory._in_waiting_thread(work)
+            except BaseException:
+                if not started.is_set():  # cancelled while it waited for a thread
+                    ep._release_bindings(exps)
+                raise
+
+        async def settle(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any) -> Any:
+            """Run an async tool to its end, and record how it ends."""
+            try:
+                result = await start()  # a call with the wrong arguments fails here, too
             except Exception as e:
-                await memory._in_thread(finish, ep, exps, args, kwargs, error=e)
+                await afinish(ep, exps, call, error=e)
                 raise
             except BaseException:  # cancelled: nothing may be awaited now, and nothing is recorded
                 ep._release_bindings(exps)
                 raise
-            await memory._in_thread(finish, ep, exps, args, kwargs, result=result)
+            await afinish(ep, exps, call, result=result)
             return result
 
-        def finish(ep: Episode, exps: list[Any], args: Any, kwargs: Any, **outcome: Any) -> None:
-            if is_control_flow(outcome.get("error")):  # leave interrupted predictions available for a retry
+        # What the consumer of a generator throws into it (as `contextmanager` does when the body of a
+        # `with` fails) goes to the tool, which may clean up. It says nothing about the tool, so from then
+        # on nothing is recorded.
+        def drive(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any) -> Generator[Any, Any, Any]:
+            chunks: list[Any] = []
+            thrown = False
+            try:
+                source = start()
+                chunk = next(source)
+                while True:
+                    if keep_chunks:
+                        chunks.append(chunk)
+                    error: BaseException | None = None
+                    try:
+                        sent = yield chunk
+                    except GeneratorExit:  # the consumer stopped early
+                        thrown = True
+                        source.close()
+                        raise
+                    except BaseException as e:
+                        thrown, error = True, e
+                    chunk = source.send(sent) if error is None else source.throw(error)
+            except StopIteration as stop:
+                value = stop.value
+            except BaseException as e:
+                if thrown:
+                    ep._release_bindings(exps)
+                else:
+                    finish(ep, exps, call, error=e)
+                raise
+            if thrown:
                 ep._release_bindings(exps)
             else:
-                ep._observe_quietly(exps, _call=lambda: _call_of(signature, args, kwargs), **outcome)
+                finish(ep, exps, call, result=chunks if keep_chunks else None)
+            return value
 
-        call = None if inspect.isroutine(fn) else type(fn).__call__  # a callable object's method
+        async def adrive(start: Callable[[], Any], ep: Episode, exps: list[Any], call: Any) -> AsyncGenerator[Any, Any]:
+            chunks: list[Any] = []
+            thrown = False
+            source: Any = None
+            try:
+                source = start()
+                chunk = await source.asend(None)
+                while True:
+                    if keep_chunks:
+                        chunks.append(chunk)
+                    error: BaseException | None = None
+                    try:
+                        sent = yield chunk
+                    except GeneratorExit:  # the consumer stopped early
+                        raise
+                    except BaseException as e:
+                        thrown, error = True, e
+                    chunk = await (source.asend(sent) if error is None else source.athrow(error))
+            except StopAsyncIteration:
+                pass
+            except Exception as e:
+                if thrown:
+                    ep._release_bindings(exps)
+                else:
+                    await afinish(ep, exps, call, error=e)
+                raise
+            except BaseException:  # stopped early or cancelled
+                ep._release_bindings(exps)
+                if source is not None:
+                    await source.aclose()
+                raise
+            if thrown:
+                ep._release_bindings(exps)
+            else:
+                await afinish(ep, exps, call, result=chunks if keep_chunks else None)
+
+        def later(result: Any, ep: Episode, exps: list[Any], call: Any) -> Any:
+            """A plain function's result that is still to come. How it ends is what counts, not that it was
+            promised."""
+            if inspect.iscoroutine(result):
+                return settle(lambda: result, ep, exps, call)
+            if inspect.isgenerator(result):
+                return drive(lambda: result, ep, exps, call)
+            if inspect.isasyncgen(result):
+                return adrive(lambda: result, ep, exps, call)
+            if asyncio.isfuture(result) and _runs_here(result):
+                return asyncio.ensure_future(settle(lambda: result, ep, exps, call))
+            ep._release_bindings(exps)  # some other thing to wait for: hand it on as it is, unrecorded
+            return result
+
+        call_method = None if inspect.isroutine(fn) else type(fn).__call__  # a callable object's method
 
         def is_a(test: Callable[[Any], bool]) -> bool:
-            return test(fn) or (call is not None and test(call))
+            return test(fn) or (call_method is not None and test(call_method))
 
         if is_a(inspect.iscoroutinefunction):
             @functools.wraps(fn)
@@ -969,81 +1137,56 @@ class Memory:
                 ep, exps = await abind()
                 if ep is None or not exps:
                     return await fn(*args, **kwargs)
-                return await settle(fn(*args, **kwargs), ep, exps, args, kwargs)
+                return await settle(lambda: fn(*args, **kwargs), ep, exps, identify(args, kwargs))
 
             wrapped: Any = awrapper
         elif is_a(inspect.isasyncgenfunction):
             @functools.wraps(fn)
             async def agwrapper(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, Any]:
                 ep, exps = await abind()
-                chunks: list[Any] = []
-                source = fn(*args, **kwargs)
+                source = (fn(*args, **kwargs) if ep is None or not exps else
+                          adrive(lambda: fn(*args, **kwargs), ep, exps, identify(args, kwargs)))
                 try:
                     chunk = await source.asend(None)
                     while True:
-                        if keep_chunks:
-                            chunks.append(chunk)
-                        chunk = await source.asend((yield chunk))
+                        error: BaseException | None = None
+                        try:
+                            sent = yield chunk
+                        except GeneratorExit:
+                            raise
+                        except BaseException as e:
+                            error = e
+                        chunk = await (source.asend(sent) if error is None else source.athrow(error))
                 except StopAsyncIteration:
-                    pass
-                except Exception as e:
-                    if ep is not None and exps:
-                        await memory._in_thread(finish, ep, exps, args, kwargs, error=e)
-                    raise
-                except BaseException:  # the consumer stopped early, or the task was cancelled
-                    if ep is not None:
-                        ep._release_bindings(exps)
+                    return
+                finally:
                     await source.aclose()
-                    raise
-                if ep is not None and exps:
-                    await memory._in_thread(finish, ep, exps, args, kwargs, result=chunks if keep_chunks else None)
 
             wrapped = agwrapper
         elif is_a(inspect.isgeneratorfunction):
             @functools.wraps(fn)
             def gwrapper(*args: Any, **kwargs: Any) -> Generator[Any, Any, Any]:
                 ep, exps = bind()
-                chunks: list[Any] = []
-
-                def tee() -> Generator[Any, Any, Any]:
-                    source = fn(*args, **kwargs)
-                    if not keep_chunks:
-                        return (yield from source)
-                    try:
-                        chunk = next(source)
-                        while True:
-                            chunks.append(chunk)
-                            chunk = source.send((yield chunk))
-                    except StopIteration as stop:
-                        return stop.value
-                    finally:
-                        source.close()
-
-                try:
-                    value = yield from tee()
-                except BaseException as e:
-                    if ep is not None:
-                        finish(ep, exps, args, kwargs, error=e)
-                    raise
-                if ep is not None:
-                    finish(ep, exps, args, kwargs, result=chunks if keep_chunks else None)
-                return value
+                if ep is None or not exps:
+                    return (yield from fn(*args, **kwargs))
+                return (yield from drive(lambda: fn(*args, **kwargs), ep, exps, identify(args, kwargs)))
 
             wrapped = gwrapper
         else:
             @functools.wraps(fn)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
                 ep, exps = bind()
+                if ep is None or not exps:
+                    return fn(*args, **kwargs)
+                call = identify(args, kwargs)
                 try:
                     result = fn(*args, **kwargs)
                 except BaseException as e:
-                    if ep is not None:
-                        finish(ep, exps, args, kwargs, error=e)
+                    finish(ep, exps, call, error=e)
                     raise
-                if ep is not None and exps:
-                    if inspect.iscoroutine(result):  # an async tool behind a plain decorator: nothing ran yet
-                        return settle(result, ep, exps, args, kwargs)
-                    finish(ep, exps, args, kwargs, result=result)
+                if _still_to_come(result):
+                    return later(result, ep, exps, call)
+                finish(ep, exps, call, result=result)
                 return result
 
             wrapped = wrapper

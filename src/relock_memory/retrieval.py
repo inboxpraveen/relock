@@ -24,9 +24,11 @@ import time
 from array import array
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
+from ._util import truncate
 from ._words import search_terms
+from .signals import ErrorClass, classify_exception
 from .types import Item
 
 log = logging.getLogger("relock_memory")
@@ -257,13 +259,23 @@ def _dot(a: Sequence[float], b: Sequence[float]) -> float:
 
 _dot = getattr(math, "sumprod", _dot)  # Python 3.12+: several times faster
 
+_Vector = tuple[int, "array[float]", "float | None"]
+"""An item's version, its embedding and that vector's length: ``None`` if it holds NaN or infinity."""
+_QUERY_END = 1500
+
+
+def _norm(vec: Sequence[float]) -> float | None:
+    size = math.sqrt(_dot(vec, vec)) if all(map(math.isfinite, vec)) else math.nan
+    return size if math.isfinite(size) else None
+
 
 class EmbeddingRetriever:
     """Cosine similarity with any ``embed(list[str]) -> list[vector]`` function.
 
-    Vectors are cached per ``(item_id, version)`` in-process, so each version is
-    embedded once; vectors of versions no longer active are dropped. Items are embedded at
-    most ``batch_size`` at a time, and a failed request loses only its own batch. Scoring is
+    The vector of each item's latest version is cached in-process, so a version is embedded once.
+    Items are embedded at most ``batch_size`` at a time, and a failed request loses only its own
+    batch. An item the model refuses (too long, say), or returns something unusable for, is left out
+    of this search, with a warning, and doesn't stop the others. Scoring is
     pure Python, which suits up to a few thousand items: beyond that, plug in a
     :class:`Retriever` backed by a vector index (pgvector, FAISS, a vector DB).
     """
@@ -276,24 +288,22 @@ class EmbeddingRetriever:
         self.embed = embed
         self.min_score = min_score
         self.batch_size = batch_size
-        self._cache: dict[tuple[str, int], tuple[array[float], float]] = {}  # -> (vector, norm)
+        self._cache: dict[str, _Vector] = {}  # by item id, for the version embedded last
+        self._warned = False
         self._lock = threading.Lock()
 
-    def _vectors(self, items: Sequence[Item], *, prune: bool) -> list[tuple[array[float], float]]:
-        keys = [(i.id, i.version) for i in items]
+    def _vectors(self, items: Sequence[Item], *, prune: bool) -> list[_Vector]:
         with self._lock:
             # Another query can prune the shared cache while this one waits on embed().
-            local = {key: self._cache[key] for key in keys if key in self._cache}
-        missing = [i for i in items if (i.id, i.version) not in local]
+            local = {i.id: v for i in items if (v := self._cache.get(i.id)) is not None and v[0] == i.version}
+        missing = [i for i in items if i.id not in local]
+        refusals = [0]
         for at in range(0, len(missing), self.batch_size):  # outside the lock: usually a network call
             batch = missing[at:at + self.batch_size]
-            vecs = list(self.embed([i.search_text() for i in batch]))
-            if len(vecs) != len(batch):
-                raise ValueError(f"embed returned {len(vecs)} vectors for {len(batch)} items")
-            done = {}
-            for i, v in zip(batch, vecs):
-                vec = array("d", v)  # a quarter of a list's memory
-                done[(i.id, i.version)] = (vec, math.sqrt(_dot(vec, vec)))
+            done: dict[str, _Vector] = {}
+            for i, v in zip(batch, self._embed_items(batch, refusals)):
+                vec = array("d", () if v is None else v)  # a quarter of a list's memory
+                done[i.id] = (i.version, vec, _norm(vec))
             local.update(done)
             with self._lock:
                 self._cache.update(done)
@@ -302,7 +312,32 @@ class EmbeddingRetriever:
                 self._cache = local
             else:
                 self._cache.update(local)
-        return [local[key] for key in keys]
+        return [local[i.id] for i in items]
+
+    def _embed_items(self, batch: Sequence[Item], refusals: list[int]) -> list[Any]:
+        """A vector for each item, or ``None`` for one the model refuses. The refused item is found by
+        halving the batch. Any other failure, such as an outage, is the caller's."""
+        try:
+            vecs = list(self.embed([i.search_text() for i in batch]))
+        except Exception as e:
+            refusals[0] += 1
+            # The query was embedded a moment ago, so a definite rejection is about these texts. If
+            # everything is refused all the same, stop asking.
+            if classify_exception(e) is not ErrorClass.PROGRAMMATIC or refusals[0] > 64:
+                raise
+            if len(batch) == 1:
+                self._unusable(batch[0], f"{type(e).__name__}: {truncate(str(e), 200)}")
+                return [None]
+            half = len(batch) // 2
+            return self._embed_items(batch[:half], refusals) + self._embed_items(batch[half:], refusals)
+        if len(vecs) != len(batch):
+            raise ValueError(f"embed returned {len(vecs)} vectors for {len(batch)} items")
+        return vecs
+
+    def _unusable(self, item: Item, why: str) -> None:
+        level, self._warned = (logging.DEBUG if self._warned else logging.WARNING), True
+        log.log(level, "relock: %s has no usable embedding (%s), so it is found by its words only. (Only the first "
+                       "such item is logged as a warning.)", item.ref, why)
 
     def rank(self, query: str, items: Sequence[Item], k: int, *,
              candidates: Collection[str] | None = None) -> list[tuple[Item, float]]:
@@ -327,14 +362,30 @@ class EmbeddingRetriever:
         pool = list(items) if candidates is None else [i for i in items if i.id in candidates]
         if not pool:
             return []
+        query = query.strip()
+        if not query:  # nothing to compare with, and most endpoints refuse it
+            return []
+        if len(query) > 2 * _QUERY_END:  # models have a limit; what is asked is said at one of the ends
+            query = f"{query[:_QUERY_END]}\n{query[-_QUERY_END:]}"
         qv = array("d", self.embed([query])[0])
-        nq = math.sqrt(_dot(qv, qv))
+        nq = _norm(qv)
+        if nq is None:
+            raise ValueError("embed returned a vector for the query that isn't made of finite numbers")
         scored = []
-        for item, (vec, nv) in zip(pool, self._vectors(pool, prune=candidates is None)):
+        odd: list[tuple[Item, int]] = []
+        for item, (_, vec, nv) in zip(pool, self._vectors(pool, prune=candidates is None)):
+            if nv is None or not vec:
+                continue
             if len(vec) != len(qv):
-                raise ValueError(f"embed returned {len(qv)} dimensions for the query but {len(vec)} for {item.ref}; "
-                                 "use one model for both")
+                odd.append((item, len(vec)))
+                continue
             scored.append((item, _dot(qv, vec) / (nq * nv) if nq and nv else 0.0))
+        if odd:
+            item, size = odd[0]
+            why = f"embed returned {len(qv)} dimensions for the query but {size} for {item.ref}; use one model for both"
+            if not scored:
+                raise ValueError(why)
+            self._unusable(item, why)
         return scored
 
 
@@ -347,9 +398,9 @@ class HybridRetriever:
     positions (``rrf_k``, and the first ``depth`` of each list). Rank fusion is much worse with a good
     embedding model, because a poor keyword match counts as much as a good one.
 
-    A retriever that raises, such as embeddings during an outage, is logged and left out for
-    ``retry_after`` seconds, so recall keeps working on the others and doesn't wait for a timeout
-    every time. Only when all of them fail does it raise.
+    A retriever that raises is logged, and that recall uses the others. After an outage, such as a
+    timeout of the embeddings endpoint, it is left out for ``retry_after`` seconds, so that recall
+    doesn't wait for it every time. Only when all of them fail does it raise.
     """
 
     supports_candidates = True
@@ -366,7 +417,8 @@ class HybridRetriever:
 
     def _failed(self, n: int, error: Exception) -> None:
         self._failures[n] += 1
-        self._resting[n] = time.monotonic() + self.retry_after
+        if classify_exception(error) is not ErrorClass.PROGRAMMATIC:  # a query it refused says nothing about the next
+            self._resting[n] = time.monotonic() + self.retry_after
         if self._failures[n] % 100 == 1:
             log.warning("relock: %s failed (%s: %s); this recall used the other retrievers. %d failure(s) so far, "
                         "logged every 100th.", type(self.retrievers[n]).__name__, type(error).__name__, error,
