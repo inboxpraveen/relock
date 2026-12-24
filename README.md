@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" alt="relock" width="252" height="64">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/inboxpraveen/relock/main/docs/assets/cover-dark.png">
+    <img src="docs/assets/cover.png" alt="relock. Memory for AI agents that fixes the rule behind a mistake." width="100%">
+  </picture>
 </p>
 
 <p align="center">
@@ -314,3 +317,5 @@ runs on other models are welcome too. [CONTRIBUTING.md](CONTRIBUTING.md) explain
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+There is a longer write-up of this project on [my portfolio](https://inboxpraveen.github.io/projects/project-16.html).
